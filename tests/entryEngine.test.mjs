@@ -145,3 +145,14 @@ test("missing, stale, future, inconsistent or malformed inputs suppress entries"
   data.now = new Date(data.market.asOf + "T16:30Z");
   assert.equal(analyzeEntry(data).triggerDate, null);
 });
+
+test("an edited date cannot renew research and a lower manual quote cannot rescue an extended close", () => {
+  const expired = input(1);
+  expired.report.analysisDate = "2025-01-02";
+  expired.readiness.asOfDate = dates[signalIndex - 1];
+  assert.equal(analyzeEntry(expired).status, "review");
+  const high = input(1);
+  high.market.bars[signalIndex + 1] = row(high.market.asOf, 70);
+  high.report.metadata = { ownerMarketPriceOverride: {value:65.2,asOf:high.market.asOf,sourceType:"User Provided"} };
+  assert.equal(analyzeEntry(high).status,"extended");
+});

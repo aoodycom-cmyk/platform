@@ -45,9 +45,15 @@ test("buy filter, library, header and plan agree, including a late quote and sta
   assert.deepEqual([late,stale,missing,past].map(c=>c.timingStatus),["extended","stale","missing","archive"]);
   assert.deepEqual(filterExternalReports([late,stale,ready,missing,past],"INTC","buy"),[ready]);
   assert.deepEqual(report,before);
+  const previousStorage=globalThis.localStorage;
+  globalThis.localStorage={ getItem:()=>null };
   await saveMarket(market);
   assert.equal(entryCard(report,{now}).verdict,"BUY");
+  globalThis.localStorage={ getItem:()=>'{invalid' };
+  assert.equal(entryCard(report,{now}).verdict,"WATCH");
+  globalThis.localStorage={ getItem:()=>null };
   await clearMarket("INTC");
+  globalThis.localStorage=previousStorage;
   assert.equal(entryCard(report,{now}).verdict,"WATCH");
 });
 test("displaying technicals never promotes an expired report, and markup is escaped",async()=>{

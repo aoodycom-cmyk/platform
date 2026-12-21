@@ -45,6 +45,10 @@ function closedDay(ms) {
   return ms === Date.UTC(y, 2, 28 + i - j - 2); // Good Friday
 }
 
+export function marketDate(now = new Date()) {
+  return newYork(now).date;
+}
+
 export function lastCompletedSession(now = new Date()) {
   const t = new Date(now);
   if (!Number.isFinite(t.getTime())) return null;
@@ -236,7 +240,9 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
   const benchmark = history(market?.benchmarkBars, end, false);
   const data = bars.length >= ENTRY_POLICY.minBars ? indicatorsAt(bars, sector, benchmark) : {};
   result.indicators = data;
-  const decisionDate = dateKey(readiness?.asOfDate || report.analysisDate);
+  const analysisDate = dateKey(report.analysisDate);
+  const reviewed = dateKey(readiness?.asOfDate || report.analysisDate);
+  const decisionDate = reviewed > analysisDate ? reviewed : analysisDate;
   if (!ticker || readiness?.status !== "verified" || !base || report.metadata?.importMethod === "quarterly_earnings_lite") {
     return finish(readiness?.status === "blocked" ? "blocked" : "review",
       "يلزم تحليل مالي كامل ومتحقق منه قبل تقييم الدخول.", "Verify a complete financial report before considering entry.");
@@ -244,7 +250,7 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
   if (mismatch) {
     return finish("blocked", "تحقق من رمز السهم والعملة وتعديل الأسعار للتجزئات.", "Check ticker, currency and split adjustments.");
   }
-  if (!today || !decisionDate || decisionDate > today || daysBetween(today, decisionDate) > ENTRY_POLICY.reportDays) {
+  if (!today || [analysisDate, reviewed].some(d => !d || d > today || daysBetween(today, d) > ENTRY_POLICY.reportDays)) {
     return finish("review", "تاريخ التقييم غير صالح أو تجاوز 100 يوم. حدّث التحليل.", "The valuation date is invalid or older than 100 days. Refresh the report.");
   }
   const thesis = report.metadata?.franklinV3Report?.thesis?.status || report.metadata?.franklinV3?.thesisStatus;
@@ -311,8 +317,8 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
     if (age >= ENTRY_POLICY.sessions) {
       return finish("expired", "انتهت مهلة الدخول بعد خمس جلسات. ننتظر اختراقا جديدا.", "The five-session window has expired. A fresh setup is required.");
     }
-    if (price > zone.entryHigh) {
-      return finish("extended", "تجاوز السعر سقف الدخول. انتظر عودة منضبطة للنطاق.", "Above the entry ceiling. Wait for a pullback into range.");
+    if (price > zone.entryHigh || last.close > zone.entryHigh) {
+      return finish("extended", "تجاوز السعر أو آخر إغلاق سقف الدخول. انتظر عودتهما للنطاق.", "Price or last close exceeded the entry ceiling. Wait for both to return to range.");
     }
     if (price <= zone.entryLow || last.close <= zone.entryLow || !checks.trend || !checks.sector || !checks.market || !checks.value) {
       return finish("watch", "يحتاج الاختراق إلى استعادة المستوى وتأكيد الاتجاه والتفوق النسبي.", "Wait for support to hold and relative strength and trend to recover.");

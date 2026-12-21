@@ -1309,13 +1309,16 @@ export function createStore(options = {}) {
       activePanel: "home",
       notice: state.language === "ar" ? "تم حذف نسخة التحليل المستورد." : "Imported analysis version deleted."
     });
+    const symbol = String(ticker || "").trim().toUpperCase();
+    if (symbol && !externalAnalyses[symbol]?.length) {
+      clearJournal(symbol);
+      void clearMarket(symbol);
+    }
   }
 
   function removeAllExternalReports(ticker) {
     const reportIds = (state.externalAnalyses?.[String(ticker || "").toUpperCase()] || []).map((report) => report?.id).filter(Boolean);
     const externalAnalyses = deleteAllExternalAnalysesForTicker(state.externalAnalyses, ticker);
-    clearJournal(ticker);
-    void clearMarket(String(ticker).toUpperCase());
     const history = reconcileDeletedReportHistory(state, ticker, reportIds);
     set({
       externalAnalyses,
@@ -1324,6 +1327,11 @@ export function createStore(options = {}) {
       activePanel: "home",
       notice: state.language === "ar" ? "تم حذف جميع التحليلات المستوردة لهذا السهم." : "All imported analyses for this ticker were deleted."
     });
+    const symbol = String(ticker || "").trim().toUpperCase();
+    if (symbol && !externalAnalyses[symbol]?.length) {
+      clearJournal(symbol);
+      void clearMarket(symbol);
+    }
   }
 
   function clearAnalystPaste() {

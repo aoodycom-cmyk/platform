@@ -10,7 +10,7 @@ function scope() {
     const session = JSON.parse(localStorage.getItem("franklinSupabaseSessionV1") || "null");
     if (session && !session.user?.id) return null;
     return encodeURIComponent(session?.user?.id || "local") + ":";
-  } catch { return "session:"; }
+  } catch { return null; }
 }
 export function marketKey(ticker) {
   const account = scope();

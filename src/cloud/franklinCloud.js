@@ -33,12 +33,14 @@ function apiError(payload, fallback) {
 }
 
 function saveSession(session) {
+  const before = getCloudSession()?.user?.id;
   if (!session) {
     localStorage.removeItem(SESSION_KEY);
-    return;
+  } else {
+    const expiresAt = session.expires_at || (Math.floor(Date.now() / 1000) + Number(session.expires_in || 3600));
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ ...session, expires_at: expiresAt }));
   }
-  const expiresAt = session.expires_at || (Math.floor(Date.now() / 1000) + Number(session.expires_in || 3600));
-  localStorage.setItem(SESSION_KEY, JSON.stringify({ ...session, expires_at: expiresAt }));
+  if (before !== session?.user?.id) globalThis.window?.dispatchEvent?.(new Event("franklin:account-change"));
 }
 
 export function getCloudSession() {

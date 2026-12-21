@@ -1,4 +1,4 @@
-import { lastCompletedSession } from "./engine.js";
+import { lastCompletedSession, marketDate } from "./engine.js";
 import { timingDecision } from "./decision.js";
 import { cachedMarket, loadMarket, saveMarket, clearMarket, marketKey } from "./marketStore.js";
 import { recordEvent, setAlerts, alertsEnabled, markRead } from "./journal.js";
@@ -58,7 +58,7 @@ export function installTiming(root, store) {
     const market = cachedMarket(ticker);
     const entry = timingDecision(report,{market});
     const event = recordEvent({report, entry, market});
-    if (event?.unread) paint();
+    if (event && (active() === ticker || store.state.activePanel === "home")) paint();
   }
   async function update(ticker, files = null, manual = false) {
     const key = marketKey(ticker), report = latest(ticker);
@@ -84,7 +84,10 @@ export function installTiming(root, store) {
         ? text("آخر إغلاق محفوظ · ","Closing prices saved · ")+market.asOf
         : text("البيانات متاحة لهذه الجلسة فقط.","Data available for this session only.")));
     } catch(error) {
-      if (valid()) notice(ticker, error.userMessage || error.message || text("تعذر التحديث.","Update failed."));
+      if (valid()) {
+        if (!manual) evaluate(ticker);
+        notice(ticker, error.userMessage || error.message || text("تعذر التحديث.","Update failed."));
+      }
     } finally { if (jobs.get(key)===id) jobs.delete(key); }
   }
   root.addEventListener("click",event=>{
@@ -133,25 +136,35 @@ export function installTiming(root, store) {
     previous = collection;
     previousSelected = selected;
     const turn = ++cycle;
-    const tickers = (selected ? [selected] : Object.keys(collection)).filter(t=>marketKey(t) && !["DEMO","FQC"].includes(t) && latest(t));
+    const tickers = Object.keys(collection).filter(t=>marketKey(t) && !["DEMO","FQC"].includes(t) && latest(t)
+      && (!selected || t===selected || alertsEnabled(t)));
+    if (selected && tickers.includes(selected)) tickers.unshift(...tickers.splice(tickers.indexOf(selected),1));
     const loaded = await Promise.all(tickers.map(loadMarket));
     if (turn!==cycle) return;
     if (loaded.some(Boolean) || force) paint();
     const close = lastCompletedSession();
-    for (const ticker of tickers) {
-      if (turn!==cycle) return;
-      const key=marketKey(ticker);
-      evaluate(ticker);
-      const market=cachedMarket(ticker);
-      if (!canFetchTimingMarket() || market?.source==="import" || market?.asOf===close ||
-        jobs.has(key) || Date.now()-(attempted.get(key)||0)<900000) continue;
-      if (selected===ticker || alertsEnabled(ticker)) await update(ticker);
+    // Evaluate once after the feed responds. Do not generate a stale/ready
+    // alert pair just because the previous close is still in the cache.
+    let current = 0;
+    async function worker() {
+      while (turn === cycle && current < tickers.length) {
+        const ticker = tickers[current++];
+        const key = marketKey(ticker);
+        if (!key || jobs.has(key)) continue;
+        const market=cachedMarket(ticker);
+        if (canFetchTimingMarket() && market?.source!=="import" && market?.asOf!==close &&
+            Date.now()-(attempted.get(key)||0)>=900000 && (selected===ticker || alertsEnabled(ticker))) {
+          await update(ticker);
+        } else evaluate(ticker);
+      }
     }
+    await Promise.all([worker(),worker()]);
   }
-  let lastDay = lastCompletedSession();
+  const calendar = () => marketDate()+"|"+lastCompletedSession();
+  let lastDay = calendar();
   const check = () => {
     if (document.hidden) return;
-    const day = lastCompletedSession();
+    const day = calendar();
     const changed=day!==lastDay;
     lastDay = day;
     if (changed) attempted.clear();
@@ -159,6 +172,18 @@ export function installTiming(root, store) {
     void refresh(changed);
   };
   store.subscribe((_,view)=>{ if (!view?.presentationOnly) void refresh(); });
+  function accountChanged() {
+    ++cycle;
+    jobs.clear();
+    attempted.clear();
+    previous=null;
+    if (["home","external-report"].includes(store.state.activePanel)) store.refreshPresentation();
+    void refresh(true);
+  }
+  window.addEventListener("franklin:account-change",accountChanged);
+  window.addEventListener("storage", e => {
+    if (e.key===null || e.key==="franklinSupabaseSessionV1") accountChanged();
+  });
   document.addEventListener("visibilitychange",check);
   window.addEventListener("pageshow",check);
   setInterval(check, 15*60*1000);

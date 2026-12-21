@@ -13,7 +13,8 @@ permissions:
 
 jobs:
   visual-gate:
-    runs-on: ubuntu-latest
+    # Playwright 1.55 requires an image with supported Chromium dependencies.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       PERCY_TOKEN: ${{ secrets.PERCY_TOKEN }}
