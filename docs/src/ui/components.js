@@ -1,3 +1,8 @@
+import { entryCard, timingDecision, decisionText } from "../timing/decision.js";
+import { timingPanel, priceLabel } from "../timing/panel.js";
+import { installTiming } from "../timing/runtime.js";
+import { revisionView } from "../timing/revisionView.js";
+import { analysisPrice } from "../timing/price.js";
 import { hasComparableRiskScore, RISK_SCALE_EXPLANATION_AR } from "../externalAnalysis/riskScoreContract.js";
 import { compact, money, percent } from "../domain/financialMetrics.js";
 import {
@@ -12,7 +17,7 @@ import {
 } from "../domain/marketColorSystem.js";
 import { rankEvaluatedCompanies } from "../engines/rankingEngine.js";
 import { DEMO_ANALYSIS_FIXTURE } from "../data/demoFlow.js";
-import { copyableExternalAnalysisJson, externalAnalysisToHomeCard, externalReportWithCompletionStatus } from "../externalAnalysis/reportAdapter.js";
+import { copyableExternalAnalysisJson, externalReportWithCompletionStatus } from "../externalAnalysis/reportAdapter.js";
 import { analyzeExternalAnalysisCompletion, FIELD_PRIORITY, FIELD_REQUIREMENTS } from "../externalAnalysis/missingFields.js";
 import { getExternalAnalysis, listLatestExternalAnalyses } from "../externalAnalysis/storage.js";
 import { normalizedEarningsPeriod } from "../externalAnalysis/historicalRequirements.js";
@@ -86,6 +91,7 @@ export function mountApp(root, store) {
   installPromptCopyDelegation(root, store);
   store.subscribe(() => render(root, store, actions));
   render(root, store, actions);
+  installTiming(root, store);
 }
 
 function installPromptCopyDelegation(root, store) {
@@ -279,7 +285,7 @@ function homeQuickActions(state) {
 }
 
 function externalAnalysesHomeSection(state) {
-  const allReports = listLatestExternalAnalyses(state.externalAnalyses || {}).filter((report) => !["DEMO", "FQC"].includes(report.company?.ticker)).map(externalAnalysisToHomeCard);
+  const allReports = listLatestExternalAnalyses(state.externalAnalyses || {}).filter((report) => !["DEMO", "FQC"].includes(report.company?.ticker)).map(report => entryCard(report));
   const reports = sortExternalReports(filterExternalReports(allReports, state.query, state.libraryFilter), state.librarySort);
   const totalReports = Object.values(state.externalAnalyses || {}).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
   return `
@@ -296,20 +302,20 @@ function externalAnalysesHomeSection(state) {
 
 function externalHomeCard(report) {
   return `
-    <article class="company-card external-company-card library-company-card terminal-watchlist-row figma-library-row v31-library-stock-row" data-franklin-v2="true" data-external-ticker="${escapeHtml(report.ticker)}" data-external-report-id="${escapeHtml(report.id)}" data-library-card data-search-text="${escapeHtml(`${report.ticker} ${report.companyName}`.toLowerCase())}">
+    <article class="company-card external-company-card library-company-card terminal-watchlist-row figma-library-row v31-library-stock-row" data-franklin-v2="true" data-external-ticker="${escapeHtml(report.ticker)}" data-external-report-id="${escapeHtml(report.id)}" data-price-as-of="${escapeHtml(report.priceAsOf || "")}" data-price-source="${escapeHtml(report.priceSource || "report")}" data-library-card data-search-text="${escapeHtml(`${report.ticker} ${report.companyName}`.toLowerCase())}">
       <div class="library-company-identity">
         ${companyLogoMarkup({ ticker: report.ticker, name: report.companyName, logoUrl: report.companyLogoDataUrl })}
         <div>
           <strong dir="auto">${escapeHtml(report.companyName || uiLabel("Company"))}</strong>
           <span><bdi dir="ltr">${escapeHtml(report.ticker)}</bdi></span>
         </div>
-        <em class="${colorClass(recommendationColorCategory(report.verdict), "badge")}">${escapeHtml(localizedExternalText(report.verdict) || "-")}</em>
+        <em class="${colorClass(recommendationColorCategory(report.verdict), "badge")}">${report.unread ? `<i class="ft-unread" aria-label="${isArabicUi() ? "تغيير جديد" : "New update"}"></i>` : ""}${escapeHtml(decisionText(report, isArabicUi()))}</em>
         ${report.hasCompanyProfile ? `<button class="profile-pill" data-profile-ticker="${escapeHtml(report.ticker)}" data-profile-report-id="${escapeHtml(report.id)}">${uiLabel("Company Profile")}</button>` : ""}
       </div>
       <div class="v31-library-price-block ${Number.isFinite(numericValue(report.morningstarFairValue)) ? "has-morningstar" : ""}">
         <div class="v31-current-price">
-          <span>${uiLabel("Current Price")}</span>
-          <strong dir="ltr">${money(report.currentPrice, 0)}</strong>
+          <span>${priceLabel(report.priceSource, isArabicUi())}</span>
+          <strong dir="ltr">${money(report.currentPrice, 2)}</strong>
         </div>
         <div class="v31-fair-value-line">
           <span>${uiLabel("Fair Value")}</span>
@@ -419,13 +425,14 @@ function normalizeRecommendationKey(value) {
   return "";
 }
 
-function filterExternalReports(reports, query, filter = "all") {
+export function filterExternalReports(reports, query, filter = "all") {
   const clean = String(query || "").trim().toLowerCase();
   return reports.filter((report) => {
     const matchesQuery = !clean || `${report.ticker} ${report.companyName}`.toLowerCase().includes(clean);
     const recommendation = normalizeRecommendationKey(report.verdict).toLowerCase();
+    const canEnter = report.timingStatus === "ready" && ["buy","add"].includes(recommendation);
     const matchesFilter = filter === "all"
-      || recommendation === filter
+      || (filter === "buy" ? canEnter : filter === "add" ? canEnter && recommendation === "add" : recommendation === filter)
       || (filter === "incomplete" && report.completionStatus?.status !== "complete");
     return matchesQuery && matchesFilter;
   });
@@ -1906,9 +1913,11 @@ function externalAnalysisReportView(state) {
   const requirementSets = state.historicalRequirementSets?.[report.company?.ticker] || [];
   const completion = reportWithCompletion.completionStatus;
   const ticker = report.company?.ticker || "-";
+  const timing = timingDecision(report, { latest: !history[0] || report.id === history[0].id });
   return `
     <section class="external-report-shell external-report-v2 stock-decision-workspace">
-      ${stockDecisionHeader(reportWithCompletion, completion)}
+      ${stockDecisionHeader(reportWithCompletion, completion, timing)}
+      ${timingPanel(report, timing, isArabicUi())}
       ${financialVerificationBanner(reportWithCompletion)}
       ${dataHealthTerminalGuard(reportWithCompletion, completion)}
       <nav class="report-section-nav" aria-label="${isArabicUi() ? "أقسام التقرير" : "Report sections"}">
@@ -1921,7 +1930,7 @@ function externalAnalysisReportView(state) {
         ${stockSection(isArabicUi() ? "الفرضية الاستثمارية" : "Investment thesis", investmentSummaryWorkspace(report), "investment-opportunity-section")}
         <div id="report-data">${stockSection(isArabicUi() ? "بيانات الشركة ومتابعتها" : "Company data & tracking", investmentDataTableArea(report), "v31-investment-tabs-section")}</div>
         <div id="report-valuation">
-        ${valuationRangeDashboard(report)}
+        ${valuationRangeDashboard(report, timing)}
         ${stockSection(isArabicUi() ? "طرق التقييم" : "Valuation Methods", summaryValuationMethodsDashboard(report), "summary-valuation-methods-section")}
         </div>
         <div id="report-assessment">
@@ -2386,25 +2395,24 @@ function quarterlyTrajectoryLabel(value) {
   return uiLabel("Not enough reported quarters");
 }
 
-function stockDecisionHeader(report = {}, completion = {}) {
-  const action = externalRecommendationAction(report);
-  const current = report.fairValueSummary?.currentPrice;
-  const upside = report.fairValueSummary?.upsideDownsidePercent;
-  const priceAtAnalysis = report.market?.priceAtAnalysis;
+function stockDecisionHeader(report = {}, completion = {}, timing = timingDecision(report)) {
+  const action = timing.verdict;
+  const current = timing.price;
+  const upside = timing.upsidePct;
+  const priceAtAnalysis = analysisPrice(report);
   return `
     <header id="stock-report-top" class="panel stock-decision-header terminal-stock-header figma-decision-card v31-stock-decision" data-franklin-v2="true">
       <div class="v31-current-price-hero">
-        <span>${isArabicUi() ? "السعر الحالي" : "Current Price"}</span>
-        <strong dir="ltr">${money(current, 0)}</strong>
+        <span>${priceLabel(timing.priceSource, isArabicUi())}</span>
+        <strong dir="ltr">${money(current, 2)}</strong>
         <small>
           <bdi dir="ltr">${escapeHtml(report.market?.currency || report.company?.currency || "USD")}</bdi>
           <i aria-hidden="true">•</i>
-          ${isArabicUi() ? "تاريخ التحليل" : "Analysis date"}
-          <bdi dir="ltr">${escapeHtml(report.analysisDate || report.reportPeriod || "—")}</bdi>
+          <bdi dir="ltr">${escapeHtml(timing.asOf || "—")}</bdi>
         </small>
       </div>
       <div class="v31-recommendation-banner ${colorClass(recommendationColorCategory(action), "tone")}">
-        <strong>${escapeHtml(localizedExternalText(action) || "-")}</strong>
+        <strong>${escapeHtml(decisionText(timing, isArabicUi()))}</strong>
       </div>
       <div class="v31-base-value-card">
         <div>
@@ -2416,7 +2424,7 @@ function stockDecisionHeader(report = {}, completion = {}) {
           <em class="${colorClass(upsideColorCategory(numericValue(upside)), "tone")}" dir="ltr">${formatExternalPercent(upside)}</em>
         </div>
         <span class="hero-upside-label">${isArabicUi() ? "الفارق إلى القيمة الأساسية" : "Return to Base"}</span>
-        ${Number.isFinite(numericValue(priceAtAnalysis)) ? `<p>${uiLabel("Price at Analysis")}: <bdi dir="ltr">${money(priceAtAnalysis, 0)}</bdi></p>` : ""}
+        ${timing.priceSource !== "report" && Number.isFinite(numericValue(priceAtAnalysis)) ? `<p>${uiLabel("Price at Analysis")}: <bdi dir="ltr">${money(priceAtAnalysis, 2)}</bdi></p>` : ""}
         ${Number.isFinite(numericValue(report.presentation?.morningstarFairValue)) ? `<p>Morningstar: <bdi dir="ltr">${money(report.presentation.morningstarFairValue, 0)}</bdi></p>` : ""}
       </div>
       ${decisionHeroSummary(report)}
@@ -2444,10 +2452,10 @@ function decisionHeroSummary(report = {}) {
   `;
 }
 
-function valuationRangeDashboard(report = {}) {
+function valuationRangeDashboard(report = {}, timing = timingDecision(report)) {
   const fairValue = report.fairValueSummary || {};
-  const current = fairValue.currentPrice;
-  const upside = fairValue.upsideDownsidePercent;
+  const current = timing.price;
+  const upside = timing.upsidePct;
   const absoluteUpside = Number.isFinite(numericValue(upside)) ? `${Math.abs(numericValue(upside)).toFixed(1)}%` : "";
   const relation = Number.isFinite(numericValue(upside))
     ? numericValue(upside) >= 0
@@ -2462,7 +2470,7 @@ function valuationRangeDashboard(report = {}) {
         <div class="v31-range-values">
           ${v31RangeMetric("Bear", fairValue.fairValueLow, "bear")}
           ${v31RangeMetric("Base", fairValue.fairValueBase, "base")}
-          ${v31RangeMetric(isArabicUi() ? "السعر الحالي" : "Current", current, "current")}
+          ${v31RangeMetric(priceLabel(timing.priceSource, isArabicUi()), current, "current")}
           ${v31RangeMetric("Bull", fairValue.fairValueHigh, "bull")}
         </div>
         ${relation ? `<p>${escapeHtml(relation)} <span aria-hidden="true">|</span> <bdi dir="ltr">Fair Value</bdi></p>` : ""}
@@ -2891,6 +2899,7 @@ function qualitativeScoreLabel(value, inverse = false) {
 }
 
 export function estimateRevisionsCard(revisions = null) {
+  if (revisions?.rows?.length) return stockSection(isArabicUi() ? "تحديثات التوقعات" : "Forecast revisions", revisionView(revisions, isArabicUi()));
   if (!revisions || typeof revisions !== "object") return "";
   const metrics = [
     [uiLabel("Revenue Estimates"), revisions.revenue],
@@ -4106,7 +4115,7 @@ function externalRecommendationView(report = {}) {
   return `
     <div class="external-recommendation-block">
       <div class="recommendation-head ${colorClass(recommendationColorCategory(action), "tone")}">
-        <span>${uiLabel("Action")}</span>
+        <span>${isArabicUi() ? "قرار التقرير وقت التحليل" : "Original research decision"} · ${escapeHtml(report.analysisDate || "—")}</span>
         <strong>${escapeHtml(localizedExternalText(action) || "-")}</strong>
         <em>${externalRecommendationConfidence(report)}</em>
       </div>

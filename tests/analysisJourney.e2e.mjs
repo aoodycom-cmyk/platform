@@ -73,6 +73,16 @@ try {
     await assertLayout(page, `${width}px result review`);
     await page.locator("[data-action='save-external-analysis']").click();
     await page.waitForFunction(() => window.__equityResearchStore.state.activePanel === "external-report");
+    const timing = page.locator(".ft-timing");
+    assert.equal(await timing.getAttribute("open"), null);
+    assert.notEqual(await timing.getAttribute("data-entry-state"), "ready");
+    await timing.locator(":scope > summary").click();
+    for (const detail of ["context", "source", "history"]) {
+      await timing.locator('[data-entry-detail="' + detail + '"] > summary').click();
+    }
+    await assertLayout(page, `${width}px expanded entry timing`);
+    await capture(page, width, "entry-timing");
+    await timing.locator(":scope > summary").click();
     const persisted = await page.evaluate(() => window.__equityResearchStore.state.externalAnalyses.INTC[0].metadata.franklinV3Report);
     assert.deepEqual(persisted, canonical, "Presentation changes must preserve every financial field and source.");
     await page.locator("[data-investment-data-tab='financials']").click();

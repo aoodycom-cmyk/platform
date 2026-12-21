@@ -511,7 +511,8 @@ export function mountCloudControls(store) {
   document.body.appendChild(trigger);
 
   let timer = null;
-  store.subscribe(() => {
+  store.subscribe((_, view) => {
+    if (view?.presentationOnly) return;
     clearTimeout(timer);
     timer = setTimeout(async () => {
       const session = await ensureCloudSession();
