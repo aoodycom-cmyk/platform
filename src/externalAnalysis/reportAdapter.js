@@ -1,9 +1,11 @@
+import { analysisPrice, priceSnapshot } from "../timing/price.js";
 import { money } from "../domain/financialMetrics.js";
 import { analyzeExternalAnalysisCompletion } from "./missingFields.js";
 import { canonicalExternalAnalysisReport } from "./schema.js";
 
 export function externalAnalysisToHomeCard(report = {}) {
   const completionStatus = externalReportCompletionStatus(report);
+  const snapshot = priceSnapshot(report);
   return {
     id: report.id,
     analysisOrigin: report.analysisOrigin,
@@ -13,8 +15,11 @@ export function externalAnalysisToHomeCard(report = {}) {
     morningstarFairValue: report.presentation?.morningstarFairValue ?? null,
     analysisDate: report.analysisDate || "",
     reportPeriod: report.reportPeriod || "",
-    currentPrice: report.fairValueSummary?.currentPrice ?? null,
-    priceAtAnalysis: report.fairValueSummary?.currentPrice ?? null,
+    currentPrice: snapshot.value,
+    priceAtAnalysis: analysisPrice(report),
+    priceSource: snapshot.source,
+    priceAsOf: snapshot.asOf,
+    marginOfSafetyPct: snapshot.marginPct,
     averageCost: report.market?.userAverageCost ?? null,
     qualityScore: report.scores?.quality ?? null,
     growthScore: report.scores?.growth ?? null,
@@ -25,7 +30,7 @@ export function externalAnalysisToHomeCard(report = {}) {
     bearFairValue: report.fairValueSummary?.fairValueLow ?? null,
     baseFairValue: report.fairValueSummary?.fairValueBase ?? null,
     bullFairValue: report.fairValueSummary?.fairValueHigh ?? null,
-    upsideToBasePct: report.fairValueSummary?.upsideDownsidePercent ?? null,
+    upsideToBasePct: snapshot.upsidePct,
     verdict: report.decision?.action || "",
     thesis: report.thesis?.shortSummary || report.thesis?.fullSummary || "",
     guidanceCount: Array.isArray(report.guidance) ? report.guidance.length : 0,

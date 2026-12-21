@@ -1,3 +1,4 @@
+import { priceSnapshot } from "../timing/price.js";
 import { normalizeFiscalQuarterPeriod as normalizeQuarterPeriod } from "../externalAnalysis/fiscalQuarterPeriod.js";
 
 const QUARTERLY_IMPORT_METHOD = "quarterly_earnings_lite";
@@ -139,17 +140,11 @@ function renderFinancialSafetyUi(store, root) {
   ensureStyles();
   const ar = document.documentElement.dir === "rtl" || document.documentElement.lang === "ar";
 
-  root.querySelectorAll(".v31-current-price > span").forEach((label) => {
-    setText(label, ar ? "سعر وقت التحليل" : "Price at analysis");
-  });
-  root.querySelectorAll(".v31-upside-line > span").forEach((label) => {
-    setText(label, ar ? "العائد إلى Base وقت التحليل" : "Return to Base at analysis");
-  });
   root.querySelectorAll(".library-completion-row > span").forEach((label) => {
     setText(label, ar ? "اكتمال الحقول" : "Field completeness");
   });
   root.querySelectorAll("select[data-library-sort] option[value='upside']").forEach((option) => {
-    setText(option, ar ? "أعلى عائد وقت التحليل" : "Highest upside at analysis");
+    setText(option, ar ? "أعلى عائد محتمل" : "Highest potential upside");
   });
 
   root.querySelectorAll("[data-external-report-id]").forEach((card) => {
@@ -157,13 +152,26 @@ function renderFinancialSafetyUi(store, root) {
     const report = findReportById(store.state.externalAnalyses, card.dataset.externalReportId);
     const host = card.querySelector(".v31-library-price-block");
     if (!report || !host) return;
+    const snapshot = priceSnapshot(report);
+    const source = card.dataset.priceSource || snapshot.source;
+    const currentLabel = host.querySelector(".v31-current-price > span");
+    const upsideLabel = host.querySelector(".v31-upside-line > span");
+    const original = source === "report";
+    const priceLabel = original ? (ar ? "سعر وقت التحليل" : "Price at analysis")
+      : source === "manual" ? (ar ? "السعر اليدوي" : "Manual price")
+      : source === "market" ? (ar ? "آخر إغلاق" : "Last close")
+      : (ar ? "آخر سعر" : "Latest price");
+    if (currentLabel) setText(currentLabel, priceLabel);
+    if (upsideLabel) setText(upsideLabel, original
+      ? (ar ? "العائد إلى Base وقت التحليل" : "Return to Base at analysis")
+      : (ar ? "العائد إلى Base" : "Return to Base"));
     let asOf = host.querySelector(".franklin-price-asof");
     if (!asOf) {
       asOf = document.createElement("small");
       asOf.className = "franklin-price-asof";
       host.append(asOf);
     }
-    setText(asOf, `${ar ? "كما في" : "As of"} ${report.analysisDate || "—"}`);
+    setText(asOf, `${ar ? "كما في" : "As of"} ${card.dataset.priceAsOf || snapshot.asOf || "—"}`);
   });
 
   const oldBanner = root.querySelector(".franklin-financial-safety-banner");

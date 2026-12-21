@@ -1,6 +1,7 @@
+import { analysisPrice, effectivePrice, normalizedOwnerQuote, restoreAnalysisSnapshot } from "../timing/price.js";
 import { fairValueAnalysisToExternalReport, isFairValueAnalysisReport } from "./fairValueAdapter.js";
 import { setByPath } from "./fieldPaths.js";
-import { franklinV3ToExternalReport } from "./v3Adapter.js";
+import { estimateRevisionsFromForecast, franklinV3ToExternalReport } from "./v3Adapter.js";
 import { isFranklinV3Report } from "./v3Contract.js";
 import { normalizeFiscalQuarterPeriodOrOriginal } from "./fiscalQuarterPeriod.js";
 import {
@@ -251,7 +252,8 @@ export function normalizeExternalAnalysisReport(input = {}, rawAnalysis = "", op
   const nativeCompany = nativeV3?.company || {};
   const marketInput = input.market || {};
   const scoresInput = input.scores || {};
-  const fairValueSummary = normalizeFairValueSummary(input);
+  const ownerQuote = normalizedOwnerQuote(input);
+  const fairValueSummary = restoreAnalysisSnapshot(input, normalizeFairValueSummary(input), ownerQuote);
   const priceTargetRequirements = normalizePriceTargetRequirements(input.priceTargetRequirements ?? input.priceTargetMonitoring);
   const requirementsAssessment = normalizeRequirementsAssessment(input.requirementsAssessment || {});
   const decision = normalizeCanonicalDecision(input);
@@ -346,7 +348,10 @@ export function normalizeExternalAnalysisReport(input = {}, rawAnalysis = "", op
     decision,
     guidance: normalizeCanonicalGuidance(input.guidance, input.nextQuarterGuidance),
     monitoringChecklist: normalizeMonitoringChecklist(input.monitoringChecklist, input.whatChangesMyMind, input.watchItems),
-    estimateRevisions: normalizeEstimateRevisions(input.estimateRevisions),
+    // Rebuild from the unmodified V3 snapshot on reload, including reports
+    // saved before per-period revisions were available.
+    estimateRevisions: (nativeV3 && estimateRevisionsFromForecast(nativeV3.forecast, nativeV3.sources, nativeIdentity.analysisDate))
+      || normalizeEstimateRevisions(input.estimateRevisions),
     companySpecificKpis: normalizeCompanySpecificKpis(input.companySpecificKpis),
     priceTargetRequirements,
     nextRequirements: normalizeFiscalQuarterFields(input.nextRequirements ?? nativeV3?.nextRequirements),
@@ -364,6 +369,7 @@ export function normalizeExternalAnalysisReport(input = {}, rawAnalysis = "", op
     completionStatus: input.completionStatus && typeof input.completionStatus === "object" ? preserveNulls(input.completionStatus) : base.completionStatus,
     userEditedFields: input.userEditedFields && typeof input.userEditedFields === "object" ? input.userEditedFields : {},
     metadata: {
+      ...(ownerQuote ? { ownerMarketPriceOverride: ownerQuote, priceSeparated: true } : {}),
       importedAt: input.metadata?.importedAt || base.metadata.importedAt,
       updatedAt: input.metadata?.updatedAt || base.metadata.updatedAt,
       importMethod: input.metadata?.importMethod || options.importMethod || null,
@@ -661,8 +667,8 @@ function attachLegacyReadAliases(report) {
   defineReadAlias(report, "watchItems", () => (report.monitoringChecklist || []).map((item) => item.metric).filter(Boolean));
   defineReadAlias(report, "nextQuarterGuidance", () => legacyNextQuarterGuidanceView(report.guidance));
   defineReadAlias(report, "valuationMethods", () => legacyValuationMethodsView(report.valuationResults));
-  defineReadAlias(report.market, "priceAtAnalysis", () => report.fairValueSummary?.currentPrice ?? null);
-  defineReadAlias(report.market, "currentPrice", () => report.fairValueSummary?.currentPrice ?? null);
+  defineReadAlias(report.market, "priceAtAnalysis", () => analysisPrice(report));
+  defineReadAlias(report.market, "currentPrice", () => effectivePrice(report));
   defineReadAlias(report.scores, "overall", () => report.decision?.investmentScore ?? null);
   defineReadAlias(report.decision, "verdict", () => report.decision?.action ?? null);
   return report;

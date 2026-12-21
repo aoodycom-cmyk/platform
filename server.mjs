@@ -3,6 +3,8 @@ import http from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { lastCompletedSession } from "./src/timing/engine.js";
+import { SECTOR_SYMBOLS, sectorETF } from "./src/timing/provider.js";
 
 export const APP_VERSION = "10.0.0";
 
@@ -42,6 +44,7 @@ export function createAppServer(options = {}) {
   const publicDir = options.publicDir || defaultPublicDir;
   const rateStore = options.rateStore || new Map();
   const fetchImpl = options.fetch || globalThis.fetch;
+  const historyCache = new Map();
 
   return http.createServer(async (request, response) => {
     applySecurityHeaders(response, env);
@@ -108,6 +111,10 @@ export function createAppServer(options = {}) {
       }
       if (request.method === "POST" && url.pathname === "/api/research-data") {
         await handleResearchData(request, response, env, fetchImpl);
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/timing-market") {
+        await handleTimingMarket(request, response, env, fetchImpl, historyCache, options.now?.() ?? new Date());
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/parse-investment-analyst") {
@@ -560,6 +567,80 @@ async function handleResearchData(request, response, env, fetchImpl) {
   });
 }
 
+// Only public price series and listing metadata enter this bounded cache. Reuse
+// in-flight requests across the same sector and discard failures immediately.
+function cachedHistory(cache, key, load) {
+  const cached = cache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.promise;
+  if (cache.size >= 192) cache.delete(cache.keys().next().value);
+  const promise = load().catch(error => {
+    if (cache.get(key)?.promise === promise) cache.delete(key);
+    throw error;
+  });
+  cache.set(key, { expires: Date.now() + 10 * 60_000, promise });
+  return promise;
+}
+
+function normalizeDailyPrices(rows, symbol, from, to) {
+  if (!Array.isArray(rows)) throw new HttpError(502, "MALFORMED_PROVIDER_RESPONSE");
+  const seen = new Set();
+  const bars = [];
+  for (const row of rows) {
+    const { date, open, high, low, close, volume } = row || {};
+    if (!/^\d{4}-\d\d-\d\d$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+        new Date(date).toISOString().slice(0, 10) !== date || String(row.symbol).toUpperCase() !== symbol) {
+      throw new HttpError(502, "MALFORMED_PROVIDER_RESPONSE");
+    }
+    if (date < from || date > to || [0, 6].includes(new Date(date).getUTCDay())) continue;
+    if (seen.has(date) || ![open, high, low, close, volume].every(Number.isFinite) || low <= 0 ||
+        high < Math.max(open, close) || low > Math.min(open, close) || volume <= 0) {
+      throw new HttpError(502, "MALFORMED_PROVIDER_RESPONSE");
+    }
+    seen.add(date);
+    // FMP full EOD close is split-adjusted; adjClose additionally includes dividends.
+    bars.push({ date, open, high, low, close, volume });
+  }
+  if (!bars.length) throw new HttpError(404, "NO_MARKET_HISTORY");
+  return bars.sort((a, b) => a.date.localeCompare(b.date)).slice(-300);
+}
+
+async function handleTimingMarket(request, response, env, fetchImpl, cache, now) {
+  assertConfigured(env.FMP_API_KEY, "FMP_NOT_CONFIGURED");
+  const body = await readJson(request, DEFAULT_BODY_LIMIT);
+  if (typeof body?.ticker !== "string") throw new HttpError(400, "INVALID_TICKER");
+  const ticker = validateTicker(body.ticker);
+  const override = body.sectorSymbol ? validateTicker(body.sectorSymbol) : null;
+  if (override && (!SECTOR_SYMBOLS.includes(override) || override === ticker)) throw new HttpError(400, "INVALID_SECTOR_PROXY");
+  const to = lastCompletedSession(now);
+  const from = new Date(Date.parse(to) - 510 * 86400000).toISOString().slice(0, 10);
+  const profile = await cachedHistory(cache, "listing:" + ticker, async () => {
+    const items = await fetchFmp(`/stable/profile?symbol=${encodeURIComponent(ticker)}`, env.FMP_API_KEY, fetchImpl);
+    const listing = Array.isArray(items) && items.find(item => item?.symbol === ticker);
+    if (!listing) throw new HttpError(404, "COMPANY_NOT_FOUND");
+    const exchange = listing.exchangeShortName || listing.exchange || "";
+    if (listing.currency !== "USD" || !/^(NASDAQ|NYSE|AMEX|CBOE|BATS|ARCA)/i.test(exchange)) {
+      throw new HttpError(422, "UNSUPPORTED_MARKET");
+    }
+    return { sector: listing.sector };
+  });
+  const proxy = override || sectorETF(profile.sector) || sectorETF(body.sector);
+  const sectorSymbol = proxy === ticker ? null : proxy;
+  const series = symbol => cachedHistory(cache, to + ":" + symbol, async () => {
+    const data = await fetchFmp(`/stable/historical-price-eod/full?symbol=${encodeURIComponent(symbol)}&from=${from}&to=${to}`, env.FMP_API_KEY, fetchImpl);
+    return { bars: normalizeDailyPrices(data, symbol, from, to), fetchedAt: now.toISOString() };
+  });
+  const [stock, benchmark, sector] = await Promise.all([
+    series(ticker), series("SPY").catch(() => null), sectorSymbol ? series(sectorSymbol).catch(() => null) : null
+  ]);
+  // Never substitute the broad market for missing sector data or manufacture
+  // an aligned price. The decision engine requires actual matching sessions.
+  sendJson(response, 200, {
+    ticker, currency: "USD", source: "FMP", priceBasis: "SPLIT_ADJUSTED", asOf: stock.bars.at(-1).date,
+    fetchedAt: stock.fetchedAt, bars: stock.bars, benchmarkSymbol: "SPY", benchmarkBars: benchmark?.bars || [],
+    sectorSymbol, sectorBars: sector?.bars || []
+  });
+}
+
 function normalizeResearchProfile(profile = {}, timestamp) {
   const management = [];
   if (profile.ceo) management.push(`CEO: ${profile.ceo}`);
@@ -897,6 +978,9 @@ function userMessage(code, request) {
     COMPANY_NOT_FOUND: ["Company was not found by the market data provider.", "لم يتم العثور على الشركة لدى مزود بيانات السوق."],
     FMP_INVALID_KEY: ["Market data provider rejected the server API key.", "رفض مزود بيانات السوق مفتاح الخادم."],
     FMP_NOT_CONFIGURED: ["Market data is not configured on the server.", "بيانات السوق غير مفعلة على الخادم."],
+    NO_MARKET_HISTORY: ["No completed daily prices are available.", "لا تتوفر أسعار إغلاق يومية مكتملة."],
+    UNSUPPORTED_MARKET: ["Timing requires a US listing priced in USD.", "يتطلب تحليل التوقيت سهما مدرجا في السوق الأمريكية بالدولار."],
+    INVALID_SECTOR_PROXY: ["Select a supported sector ETF.", "اختر صندوق قطاع متاحا للمقارنة."],
     FMP_RATE_LIMIT: ["Market data provider rate limit reached. Try again later.", "تم الوصول إلى حد طلبات مزود بيانات السوق. حاول لاحقًا."],
     INPUT_TOO_LONG: ["Input is too long for production processing.", "المدخلات طويلة جدًا للمعالجة."],
     INTERNET_CONNECTION_FAILURE: ["Provider connection failed. Try again later.", "فشل الاتصال بمزود البيانات. حاول لاحقًا."],

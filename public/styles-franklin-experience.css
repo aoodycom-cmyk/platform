@@ -345,3 +345,48 @@ body .franklin-cloud-panel { background: var(--experience-surface) !important; c
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* Entry timing uses the report’s existing palette, typography and spacing. */
+.mobile-app-frame .ft-timing {
+  display:block; width:100%; min-width:0; max-width:100%; margin-block:14px;
+  border:1px solid var(--experience-line); border-radius:14px; background:var(--experience-surface);
+  color:var(--experience-ink); font:inherit; text-align:start; overflow-wrap:anywhere;
+}
+.ft-timing summary {
+  display:block; position:relative; min-height:46px; padding:13px 0; padding-inline-end:24px;
+  font-size:14px; font-weight:650; line-height:1.65; cursor:pointer; list-style:none;
+}
+.ft-timing summary::-webkit-details-marker {display:none}
+.ft-timing summary::after {content:"+";position:absolute;inset-inline-end:3px;top:10px;color:var(--experience-muted);font:20px/1.4 system-ui}
+.ft-timing[open]>summary::after,.ft-timing details[open]>summary::after {content:"−"}
+.ft-timing>summary {padding:14px 18px;padding-inline-end:42px}
+.ft-timing>summary::after {inset-inline-end:16px;top:13px}
+.ft-timing>summary>span {display:flex;align-items:center;justify-content:space-between;gap:4px 10px;flex-wrap:wrap;font-size:16px}
+.ft-timing>summary b {font-size:13px;color:#f2c774}
+.ft-timing[data-entry-state=ready]>summary b {color:var(--experience-accent)}
+.ft-timing:is([data-entry-state=blocked],[data-entry-state=invalidated])>summary b {color:#ffabb5}
+.ft-timing>summary small,.ft-timing p,.ft-historical {display:block;font-size:13px;line-height:1.8;color:var(--experience-muted);font-weight:450;margin:5px 0 0}
+.ft-timing>.ft-body {padding:0 18px 6px}
+.ft-timing .ft-body,.ft-timing details {min-width:0;max-width:100%}
+.ft-timing details,.ft-timing ol li {border-top:1px solid var(--experience-line);margin:0}
+.ft-timing details .ft-body {padding-block:0 14px}
+.ft-timing .ft-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0;padding:12px;border-radius:10px;background:var(--experience-raised)}
+.ft-timing dt,.ft-timing figcaption,.ft-timing figure>div {color:var(--experience-muted);font-size:12px}
+.ft-timing dd {margin:0;font-weight:650;font-size:15px;line-height:1.6;font-variant-numeric:tabular-nums}
+.ft-timing ul,.ft-timing ol {margin:8px 0 12px;padding:0;list-style:none;font-size:13px}
+.ft-timing .ft-checks li,.ft-timing figure>div,.ft-timing label {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:3px 10px;line-height:1.8;padding-block:3px}
+.ft-checks strong {font-weight:600;color:var(--experience-muted)}
+.ft-checks strong[data-pass=true] {color:var(--experience-accent)}
+.ft-checks strong[data-pass=false] {color:#f2c774}
+.ft-timing figure {margin:6px 0;color:var(--experience-muted)}
+.ft-timing svg {display:block;width:100%;max-height:180px;height:auto;margin:5px 0}
+.ft-timing .ft-tools {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-block:8px}
+.ft-timing button,.ft-timing select {margin:0;max-width:100%;width:auto;min-height:44px;min-width:44px;padding:8px 12px;border-radius:9px;border:1px solid var(--experience-line);background:var(--experience-raised);color:var(--experience-ink);font:inherit;font-size:14px;line-height:1.6;cursor:pointer}
+.ft-timing select {font-size:16px}
+.ft-timing li,.ft-timing label {font-size:13px}
+.ft-timing ol li {padding:8px 0}
+.ft-timing p[role=status],.ft-timing button[aria-pressed=true] {color:var(--experience-accent)}
+.ft-unread {display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--experience-accent);margin-inline-end:6px}
+.mobile-app-frame .v31-stock-decision .v31-current-price-hero strong {max-width:100%;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+@media(min-width:680px){.ft-timing .ft-grid {grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:400px){.mobile-app-frame .v31-stock-decision .v31-current-price-hero>strong {font-size:clamp(19px,5.7vw,24px)!important}}

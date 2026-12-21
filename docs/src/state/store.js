@@ -1,3 +1,5 @@
+import { clearMarket } from "../timing/marketStore.js";
+import { clearJournal } from "../timing/journal.js";
 import { hasComparableRiskScore } from "../externalAnalysis/riskScoreContract.js";
 import { createCompanyShell } from "../data/sampleData.js";
 import { DEMO_ANALYSIS_FIXTURE } from "../data/demoFlow.js";
@@ -1307,6 +1309,11 @@ export function createStore(options = {}) {
       activePanel: "home",
       notice: state.language === "ar" ? "تم حذف نسخة التحليل المستورد." : "Imported analysis version deleted."
     });
+    const symbol = String(ticker || "").trim().toUpperCase();
+    if (symbol && !externalAnalyses[symbol]?.length) {
+      clearJournal(symbol);
+      void clearMarket(symbol);
+    }
   }
 
   function removeAllExternalReports(ticker) {
@@ -1320,6 +1327,11 @@ export function createStore(options = {}) {
       activePanel: "home",
       notice: state.language === "ar" ? "تم حذف جميع التحليلات المستوردة لهذا السهم." : "All imported analyses for this ticker were deleted."
     });
+    const symbol = String(ticker || "").trim().toUpperCase();
+    if (symbol && !externalAnalyses[symbol]?.length) {
+      clearJournal(symbol);
+      void clearMarket(symbol);
+    }
   }
 
   function clearAnalystPaste() {
@@ -1488,8 +1500,10 @@ export function createStore(options = {}) {
     updateResearch();
   }
 
-  function clearLocalData() {
+  async function clearLocalData() {
     createLocalStateBackup(localStorage, localStorage.getItem(STORAGE_KEY), "manual-clear");
+    clearJournal();
+    await clearMarket();
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem("equityResearchLanguage");
     window.sessionStorage?.clear();
@@ -1732,6 +1746,9 @@ export function createStore(options = {}) {
   return {
     state,
     set,
+    refreshPresentation() {
+      listeners.forEach(listener => listener(state, { presentationOnly: true }));
+    },
     setCompany,
     openValuationWorkspace,
     startBlankAnalysis,

@@ -85,7 +85,7 @@ export function franklinV3ToExternalReport(input = {}, rawAnalysis = "", options
     } : (input.decision || {}),
     guidance: Array.isArray(latestQuarter.guidance) ? latestQuarter.guidance : [],
     monitoringChecklist: Array.isArray(input.monitoringChecklist) ? input.monitoringChecklist : [],
-    estimateRevisions: estimateRevisionsFromForecast(input.forecast),
+    estimateRevisions: estimateRevisionsFromForecast(input.forecast, input.sources, identity.analysisDate),
     companySpecificKpis: companyKpisFromLatestQuarter(latestQuarter),
     priceTargetRequirements: nextRequirementsFromV3(nextRequirements, reportPeriod, identity),
     previousRequirementsEvaluation: previousEvaluationFromV3(previousEvaluation, input, reportPeriod, {
@@ -353,30 +353,106 @@ function companyKpisFromLatestQuarter(latestQuarter = {}) {
     }).filter(Boolean);
 }
 
-function estimateRevisionsFromForecast(forecast = {}) {
-  const revisions = Array.isArray(forecast?.estimateRevisions) ? forecast.estimateRevisions : [];
-  if (!revisions.length) return null;
-  return {
-    periodDays: null,
-    asOfDate: null,
-    revenue: revisionMetric(revisions, "revenue"),
-    eps: revisionMetric(revisions, "eps"),
-    ebitda: revisionMetric(revisions, "ebitda"),
-    overallDirection: "unknown",
-    interpretation: forecast.summary || null,
-    confidence: null,
-    source: null
-  };
+// Keep separate time series for each fiscal period, accounting basis and source
+// category. Never infer analyst consensus from an issuer's guidance.
+function revisionLabel(value) {
+  return typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
 }
 
-function revisionMetric(revisions = [], metricName) {
-  const item = revisions.find((entry) => String(entry?.metric || "").toLowerCase() === metricName);
-  if (!item) return null;
+function metricKey(label) {
+  const key = label.toLowerCase().replace(/[أإآ]/g, "ا").replace(/[\u064b-\u065fـ]/g, "")
+    .replace(/[-_/()]/g, " ").replace(/\s+/g, " ").trim();
+  if (/^(?:(?:total |net )?(?:revenue[s]?|sales)|(?:اجمالي |صافي )?(?:ال)?(?:ايراد(?:ات)?|مبيعات))$/.test(key)) return "revenue";
+  if (/^(?:(?:adj(?:usted)?\.? |diluted |basic |non gaap |gaap )*(?:eps|earnings per share)|(?:ربح|ربحية|ارباح) (?:ال)?سهم(?: (?:المخفف|المعدل|المخففة|المعدلة|الاساسي))*)$/.test(key)) return "eps";
+  if (/^(?:(?:adjusted )?ebitda|الارباح قبل الفوائد والضرائب والاستهلاك والاطفاء)$/.test(key)) return "ebitda";
+  if (/^(?:fcf|free cash flow|(?:ال)?تدفق(?:ات)? (?:النقدي(?:ة)? )?الحر(?:ة)?)$/.test(key)) return "fcf";
+  return label;
+}
+
+function revisionPeriod(raw) {
+  const period = revisionLabel(raw).replace(/[٠-٩]/g, digit => String(digit.charCodeAt(0) - 1632));
+  const year = period.match(/^(?:FY|السنة المالية|العام المالي)\s*(\d{4})$/i);
+  return year ? "FY" + year[1] : normalizeFiscalQuarterPeriod(period) || period;
+}
+
+function snapshotDate(raw) {
+  const day = revisionLabel(raw);
+  if (!/^\d{4}-\d\d-\d\d$/.test(day)) return null;
+  const date = new Date(day);
+  return Number.isFinite(date.valueOf()) && date.toISOString().startsWith(day) ? day : null;
+}
+
+function revisionRow(item, source, asOf) {
+  const label = revisionLabel(item.metric);
+  const period = revisionPeriod(item.period);
+  const unit = revisionLabel(item.unit);
+  const accountingBasis = revisionLabel(item.accountingBasis);
+  const previousSnapshotDate = snapshotDate(item.previousSnapshotDate);
+  const updatedSnapshotDate = snapshotDate(item.updatedSnapshotDate);
+  const number = value => Number.isFinite(value) ? value : null;
+  const previousEstimate = number(item.previousEstimate);
+  const currentEstimate = number(item.updatedEstimate);
+  const sourceId = revisionLabel(item.sourceId);
+  const sourceType = source?.type || source?.sourceType;
+  const companySource = ["Investor Relations", "SEC", "Earnings Call"].includes(sourceType);
+  const guidance = /guidance|توجيه|توقعات (?:الإدارة|الشركة)/i.test(revisionLabel(item.reason) + " " + revisionLabel(source?.title));
+  const kind = sourceType === "Consensus Data" ? "consensus" : companySource && guidance ? "guidance" : "unknown";
+  const dated = Boolean(previousSnapshotDate && updatedSnapshotDate && previousSnapshotDate < updatedSnapshotDate &&
+    (!asOf || updatedSnapshotDate <= asOf));
+  const paired = dated && previousEstimate !== null && currentEstimate !== null && !!period && !!accountingBasis && !!unit;
+  const comparable = paired && !!sourceId && kind !== "unknown";
+  // A negative base inverts conventional percentage signs. Use the estimates
+  // themselves to establish direction, suppressing an undefined or inverted %.
+  const changePercent = comparable && previousEstimate > 0 ? number(item.changePct) : null;
+  const trend = !comparable || number(item.changePct) === null ? null
+    : currentEstimate > previousEstimate ? "up" : currentEstimate < previousEstimate ? "down" : "flat";
+  return { kind, metric: metricKey(label), label, period, unit, accountingBasis, sourceId, previousSnapshotDate,
+    updatedSnapshotDate, previousEstimate, currentEstimate, changePercent, trend, comparable };
+}
+
+export function estimateRevisionsFromForecast(forecast, sources, analysisDate) {
+  const revisions = forecast?.estimateRevisions;
+  if (!Array.isArray(revisions) || !revisions.length) return null;
+  const sourceMap = new Map((Array.isArray(sources) ? sources : []).map(s => [s?.id, s]));
+  const asOf = snapshotDate(analysisDate);
+  const records = revisions.filter(item => revisionLabel(item?.metric))
+    .map(item => revisionRow(item, sourceMap.get(item.sourceId), asOf));
+  const series = row => JSON.stringify([row.kind, row.metric, row.period, row.accountingBasis.toLowerCase(), row.unit, row.sourceId]);
+  const order = (a, b) => a === b ? 0 : a < b ? -1 : 1;
+  records.sort((a, b) => order(b.updatedSnapshotDate || "", a.updatedSnapshotDate || "")
+    || order(b.previousSnapshotDate || "", a.previousSnapshotDate || "")
+    || order(JSON.stringify(a), JSON.stringify(b)));
+  const latest = new Map();
+  for (const row of records) {
+    const key = series(row);
+    const existing = latest.get(key);
+    if (!existing) latest.set(key, row);
+    else if (row.updatedSnapshotDate === existing.updatedSnapshotDate && row.previousSnapshotDate === existing.previousSnapshotDate &&
+      (row.currentEstimate !== existing.currentEstimate || row.previousEstimate !== existing.previousEstimate || row.changePercent !== existing.changePercent)) {
+      // A conflict is not resolved by input order or by choosing the most bullish value.
+      Object.assign(existing, { comparable: false, conflict: true, trend: null, changePercent: null, currentEstimate: null, previousEstimate: null });
+    }
+  }
+  const rows = [...latest.values()];
+  if (!rows.length) return null;
+  const consensus = rows.filter(row => row.kind === "consensus");
+  // Legacy consumers expect one number per metric, never mix fiscal periods or analyst sources.
+  const summary = key => {
+    const matching = consensus.filter(row => row.metric === key);
+    if (matching.length !== 1 || !matching[0].comparable) return null;
+    const { trend, previousEstimate, currentEstimate, changePercent } = matching[0];
+    return { trend, previousEstimate, currentEstimate, changePercent };
+  };
+  const first = consensus[0];
+  const sameWindow = first && consensus.every(row => row.comparable && row.period === first.period &&
+    row.updatedSnapshotDate === first.updatedSnapshotDate && row.previousSnapshotDate === first.previousSnapshotDate);
   return {
-    trend: trendFromChange(item.changePct),
-    currentEstimate: item.updatedEstimate ?? null,
-    previousEstimate: item.previousEstimate ?? null,
-    changePercent: item.changePct ?? null
+    rows,
+    periodDays: sameWindow ? (Date.parse(first.updatedSnapshotDate) - Date.parse(first.previousSnapshotDate)) / 86400000 : null,
+    asOfDate: sameWindow ? first.updatedSnapshotDate : null,
+    revenue: summary("revenue"), eps: summary("eps"), ebitda: summary("ebitda"),
+    overallDirection: "unknown", interpretation: forecast.summary || null, confidence: null,
+    source: sameWindow && consensus.every(row => row.sourceId === first.sourceId) ? first.sourceId : null
   };
 }
 
@@ -417,12 +493,4 @@ function normalizeDate(value) {
   if (value === null || value === undefined) return null;
   const clean = String(value).trim();
   return clean || null;
-}
-
-function trendFromChange(value) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return null;
-  if (number > 0) return "up";
-  if (number < 0) return "down";
-  return "flat";
 }
