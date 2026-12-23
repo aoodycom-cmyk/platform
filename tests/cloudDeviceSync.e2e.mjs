@@ -68,7 +68,9 @@ try {
 
   const devices = await Promise.all([device(), device()]);
   const [one, two] = devices;
-  await edit(one, "UNCLAIMED");
+  // Either client may lose the race. Both must have an offline workspace
+  // to exercise the explicit choice screen after logout.
+  await Promise.all(devices.map(page => edit(page, "UNCLAIMED")));
   await login(one, ALICE);
   assert.equal(await note(one), "");
   await edit(one, "BASE");
