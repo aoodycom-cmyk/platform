@@ -182,3 +182,30 @@ test("Future New York calendar dates have a distinct message in summer and winte
     assert.match(read(midnight + 102 * 86400000).reason, /100/);
   }
 });
+
+test("A provider filing conflict, failed lookup or later report suspends a valid breakout", async () => {
+  const report = await fixture();
+  const statement = { symbol:"INTC", date:"2026-06-27", filingDate:"2026-07-25", fiscalYear:"2026",
+    period:"Q2", revenue:16128000000, reportedCurrency:"USD" };
+  const inspect = statements => timingDecision(report, { market:{ ...market, source:"FMP", statements }, now });
+  assert.equal(inspect([statement]).verdict, "BUY");
+  for (const [rows, check] of [[null, "UNAVAILABLE"], [[{...statement, revenue:100}], "CONFLICT"],
+    [[{...statement, filingDate:"2026-08-25"}], "LATER_FILING"]]) {
+    const assessed = inspect(rows);
+    assert.equal(assessed.revenueCheck, check);
+    assert.equal(assessed.verdict, "REVIEW");
+    assert.equal(assessed.entryLow, null);
+    assert.equal(assessed.triggerDate, null);
+  }
+});
+
+test("A timestamp with an offset uses the US session and cannot authorize a future observation", async () => {
+  const report = await fixture();
+  const original = report.metadata.franklinV3Report.marketPrice;
+  original.asOf = "2026-08-22T02:00:00+06:00"; // New York close on Friday Aug 21.
+  const evaluate = () => analyzeEntry({ report, market, now, readiness:{status:"verified"} });
+  assert.equal(evaluate().status, "ready");
+  report.analysisDate = "2026-08-24T23:00:00Z";
+  assert.equal(evaluate().status, "review");
+  assert.match(evaluate().reasonEn, /future/);
+});

@@ -21,6 +21,7 @@ function priceSymbol(url) {
 }
 const tickerKey = v => String(v || "").toUpperCase().replaceAll("-", ".");
 const dayOnly = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+const calendarDay = v => dayOnly(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().startsWith(v);
 const dayAtClose = day => new Date(day + "T23:59:59Z");
 const eastern = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York",
   hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
@@ -101,13 +102,19 @@ export function compareQuarterlyRevenue(native, market) {
   const currency = native.company?.reportingCurrency;
   const factor = scale(revenue?.unit, currency);
   if (!id || !factor || !Number.isFinite(revenue?.actualValue) || !Array.isArray(market.statements)) return "UNAVAILABLE";
+  if (market.ticker !== id.ticker || market.currency !== native.company?.tradingCurrency) return "CONFLICT";
   const cutoff = String(id.analysisDate).slice(0, 10);
+  if (!calendarDay(cutoff) || !calendarDay(id.periodEndDate)) return "UNAVAILABLE";
   const sameEnd = market.statements.filter(s => s?.date === id.periodEndDate);
   if (sameEnd.length !== 1) return sameEnd.length ? "CONFLICT" : "UNAVAILABLE";
   const filing = sameEnd[0];
   if (filing.symbol !== id.ticker || filing.period !== id.fiscalQuarter ||
       String(filing.fiscalYear) !== String(id.fiscalYear) || filing.reportedCurrency !== currency) return "CONFLICT";
-  if (!dayOnly(filing.filingDate) || filing.filingDate < filing.date || !Number.isFinite(filing.revenue)) return "UNAVAILABLE";
+  // Check again after local cache hydration, even when a previous server
+  // version already normalized the statement. Never certify an impossible date.
+  if (market.statements.some(row => !calendarDay(row?.date) || !calendarDay(row?.filingDate) ||
+      row.filingDate < row.date || !Number.isFinite(row.revenue))) return "UNAVAILABLE";
+  if (market.statements.some(row => row.symbol !== id.ticker)) return "CONFLICT";
   if (filing.filingDate > cutoff || market.statements.some(row =>
       row?.symbol === id.ticker && row.date > id.periodEndDate && dayOnly(row.filingDate))) return "LATER_FILING";
   const actual = revenue.actualValue * factor;

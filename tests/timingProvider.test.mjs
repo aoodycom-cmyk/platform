@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createAppServer } from "../server.mjs";
 import { canFetchTimingMarket, fetchTimingMarket, sectorETF } from "../src/timing/provider.js";
+import { compareQuarterlyRevenue } from "../src/financialSafety/sourceEvidence.js";
 
 const env = { APP_ACCESS_PASSWORD: "private-test", FMP_API_KEY: "local-test-secret" };
 const eod = "/api/timing-market";
 const row = (symbol, date) => ({ symbol, date, open: 9, close: 10, adjClose: 5, high: 11, low: 9, volume: 578 });
 const history = sym => ["2026-04-13", "2026-04-10", "2026-04-09"].map(date => row(sym, date));
 
-async function launch(t, { bars = history, profile = {}, config = {} } = {}) {
+async function launch(t, { bars = history, profile = {}, config = {}, statements } = {}) {
   let clock = "2026-04-13T19:59:59Z"; // Monday, one second before the US close.
   const calls = [];
   const server = createAppServer({
@@ -22,6 +23,7 @@ async function launch(t, { bars = history, profile = {}, config = {} } = {}) {
         return Response.json([{ symbol, exchange: "NASDAQ", currency: "USD", sector: "Technology", ...profile }]);
       }
       if (url.pathname === "/stable/historical-price-eod/full") return Response.json(bars(symbol));
+      if (url.pathname === "/stable/income-statement" && statements) return statements(symbol);
       return Response.json([], { status: 404 });
     }
   });
@@ -61,6 +63,49 @@ test("Authenticated EOD data is bounded by the NY close, split-adjusted and shar
   assert.equal(api.calls.filter(x => x[1] === "SPY").length, 1);
   api.move("2026-04-13T20:01:00Z");
   assert.equal((await (await api.load()).json()).asOf, "2026-04-13");
+});
+
+test("A failed statement fetch cannot authorize a trade and a same-session retry can recover", async t => {
+  const report = {
+    reportIdentity: { ticker:"TEST", periodEndDate:"2026-03-31", fiscalYear:2026, fiscalQuarter:"Q1", analysisDate:"2026-04-13" },
+    company: { reportingCurrency:"USD", tradingCurrency:"USD" },
+    latestQuarter: { coreMetrics: { revenue:{ actualValue:12.5, unit:"USD million" } } }
+  };
+  let count = 0;
+  const api = await launch(t, { statements: symbol => {
+    if (!count++) return Response.json([], {status:503});
+    return Response.json([{symbol, fiscalYear:"2026", period:"Q1", date:"2026-03-31", filingDate:"2026-04-10",
+      reportedCurrency:"USD", revenue:12500000, extraPrivateProviderField:"excluded"}]);
+  }});
+  const load = async () => (await api.load("TEST", {includeStatements:true})).json();
+  const unavailable = await load();
+  assert.equal(unavailable.statements, null);
+  assert.equal(compareQuarterlyRevenue(report, unavailable), "UNAVAILABLE");
+  const current = await load();
+  assert.equal(count, 2);
+  assert.equal(compareQuarterlyRevenue(report, current), "MATCH");
+  assert.equal(JSON.stringify(current).includes("excluded"), false);
+  assert.equal(JSON.stringify(current).includes(env.FMP_API_KEY), false);
+  assert.equal(compareQuarterlyRevenue(report, {...current, ticker:"OTHER"}), "CONFLICT");
+  const invalidDate = { ...current.statements[0], filingDate:"2026-03-32" };
+  assert.equal(compareQuarterlyRevenue(report, {...current, statements:[invalidDate]}), "UNAVAILABLE");
+});
+
+test("A request for provider evidence must retain provenance, price basis and comparison symbols", async t => {
+  const valid = { ticker:"TEST", currency:"USD", bars:history("TEST").reverse(), asOf:"2026-04-13",
+    source:"FMP", priceBasis:"SPLIT_ADJUSTED", benchmarkSymbol:"SPY", sectorSymbol:"XLK", benchmarkBars:[], sectorBars:[], statements:null };
+  let response;
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    assert.deepEqual(JSON.parse(init.body), { ticker:"TEST", sector:"", sectorSymbol:"XLK", includeStatements:true });
+    return Response.json(response);
+  });
+  const load = () => fetchTimingMarket({ ticker:"TEST", sectorSymbol:"XLK", includeStatements:true, report:{omit:true} });
+  for (const bad of [{ source:"import" }, { source:null }, { priceBasis:"RAW" }, { benchmarkSymbol:"IWM" }, {sectorSymbol:"XLI"}]) {
+    response = { ...valid, ...bad };
+    await assert.rejects(load(), {code:"MARKET_EVIDENCE_INVALID"});
+  }
+  response = valid;
+  assert.deepEqual(await load(), valid);
 });
 
 test("Missing comparators are not fabricated, malformed or foreign series are rejected", async t => {

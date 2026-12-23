@@ -60,6 +60,14 @@ export async function fetchTimingMarket({ ticker, sector, sectorSymbol, includeS
         !Array.isArray(data.sectorBars) || !Array.isArray(data.benchmarkBars)) {
       throw timingError("HISTORY_UNAVAILABLE", "لا تتوفر بيانات إغلاق صالحة لهذا السهم.", "No usable daily prices for this stock.");
     }
+    // An online response cannot turn itself into an offline import and skip
+    // the statement check. A failed statement lookup is still useful for
+    // charting: the decision layer will mark it UNAVAILABLE and withhold entry.
+    if (includeStatements === true && (data.source !== "FMP" || data.priceBasis !== "SPLIT_ADJUSTED" ||
+        data.benchmarkSymbol !== "SPY" || (data.sectorSymbol != null && !SECTOR_SYMBOLS.includes(data.sectorSymbol)) ||
+        (sectorSymbol && String(sectorSymbol).trim().toUpperCase() !== data.sectorSymbol))) {
+      throw timingError("MARKET_EVIDENCE_INVALID", "تعذّر التحقق من مصدر الأسعار أو وحدة السهم أو مؤشرات المقارنة.", "Cannot confirm the price source, share basis or comparison symbols.");
+    }
     return data;
   } catch (error) {
     if (error?.userMessage) throw error;

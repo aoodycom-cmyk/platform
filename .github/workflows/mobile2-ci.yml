@@ -49,8 +49,12 @@ jobs:
       - name: Run frozen real-world benchmark
         run: npm run test:real-world
 
+      - name: Pull isolated PostgreSQL test runtime
+        run: docker pull postgres:17
+
       - name: Run tests
         env:
+          FRANKLIN_TEST_POSTGRES: "1"
           FRANKLIN_UX_ARTIFACT_DIR: artifacts/experience-review
         run: npm test
 
@@ -60,6 +64,7 @@ jobs:
       - name: Verify WebKit mobile journeys
         env:
           FRANKLIN_E2E_BROWSER: webkit
+          FRANKLIN_TEST_POSTGRES: "1"
           FRANKLIN_UX_ARTIFACT_DIR: artifacts/experience-review
         run: npm run test:e2e
 

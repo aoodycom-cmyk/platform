@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { lastCompletedSession } from "./src/timing/engine.js";
 import { SECTOR_SYMBOLS, sectorETF } from "./src/timing/provider.js";
+import { isBillingId } from "./billing/subscriptions.mjs";
 
 export const APP_VERSION = "10.0.0";
 
@@ -45,6 +46,8 @@ export function createAppServer(options = {}) {
   const rateStore = options.rateStore || new Map();
   const fetchImpl = options.fetch || globalThis.fetch;
   const historyCache = new Map();
+  const billingMode = env.FRANKLIN_REQUIRE_SUBSCRIPTION === undefined
+    ? "false" : String(env.FRANKLIN_REQUIRE_SUBSCRIPTION).trim().toLowerCase();
 
   return http.createServer(async (request, response) => {
     applySecurityHeaders(response, env);
@@ -105,17 +108,11 @@ export function createAppServer(options = {}) {
         await checkRateLimit(request, response, rateStore, env, `${request.method}:${url.pathname}`, rateLimitFor(url.pathname, env));
         // The existing private login is shared. It cannot prove membership.
         // A commercial host must resolve an independent authenticated owner.
-        if (env.FRANKLIN_REQUIRE_SUBSCRIPTION === "true") {
-          if (!options.subscriptionLedger || typeof options.resolveSubscriber !== "function") {
-            throw new HttpError(503, "BILLING_UNAVAILABLE");
-          }
-          const owner = await options.resolveSubscriber(request);
-          if (!owner) throw new HttpError(401, "AUTH_REQUIRED");
-          const membership = options.subscriptionLedger.status(owner);
-          if (request.method === "GET" && url.pathname === "/api/subscription") {
-            return sendJson(response, 200, { ...membership, invoices: options.subscriptionLedger.invoices(owner) });
-          }
-          if (membership.active !== true) throw new HttpError(403, "SUBSCRIPTION_REQUIRED");
+        if (billingMode !== "false") {
+          if (billingMode !== "true" && billingMode !== "1") throw new HttpError(503, "BILLING_UNAVAILABLE");
+          const accountView = request.method === "GET" && url.pathname === "/api/subscription";
+          const membership = await checkSubscription(request, options, accountView);
+          if (accountView) return sendJson(response, 200, membership);
         }
       }
 
@@ -162,6 +159,46 @@ export function createAppServer(options = {}) {
       sendText(response, 404, "Not found", "text/plain; charset=utf-8");
     }
   });
+}
+
+// Authorization runs before any paid handler or provider cache lookup. Resolve
+// an authenticated identity independently of query parameters and request JSON.
+async function checkSubscription(request, options, accountView) {
+  const ledger = options.subscriptionLedger;
+  if (typeof options.resolveSubscriber !== "function" || typeof ledger?.status !== "function") {
+    throw new HttpError(503, "BILLING_UNAVAILABLE");
+  }
+  const clock = () => Number(options.now ? options.now() : Date.now());
+  try {
+    const owner = await options.resolveSubscriber(request);
+    if (!isBillingId(owner)) throw new HttpError(401, "AUTH_REQUIRED");
+    const at = clock();
+    if (!Number.isSafeInteger(at) || at < 0) throw new HttpError(503, "BILLING_UNAVAILABLE");
+    const status = await ledger.status(owner, at);
+    if (typeof status?.active !== "boolean" || (status.owner !== undefined && status.owner !== owner)) {
+      throw new HttpError(503, "BILLING_UNAVAILABLE");
+    }
+    if (status.active && !Number.isSafeInteger(status.paidThrough)) throw new HttpError(503, "BILLING_UNAVAILABLE");
+    const active = status.active && status.paidThrough > at && status.paidThrough > clock();
+    if (!accountView) {
+      if (!active) throw new HttpError(403, "SUBSCRIPTION_REQUIRED");
+      return;
+    }
+    // Inactive users may still see their own billing history. Never reflect
+    // extra provider fields, payment IDs or owner metadata to a browser.
+    const rows = await ledger.invoices(owner);
+    const invoices = rows.map(({ id, owner: billedTo, amount, currency, starts, ends, refunded }) => {
+      if ((billedTo !== undefined && billedTo !== owner) || !isBillingId(id) ||
+          !Number.isSafeInteger(amount) || amount <= 0 || typeof currency !== "string" || !/^[A-Z]{3}$/.test(currency) ||
+          !Number.isSafeInteger(starts) || !Number.isSafeInteger(ends) || starts < 0 || ends <= starts ||
+          ![0, 1, true, false].includes(refunded)) throw new HttpError(503, "BILLING_UNAVAILABLE");
+      return { id, amount, currency, starts, ends, refunded };
+    });
+    return { active, paidThrough: active ? status.paidThrough : null, renews: active && status.renews === true, invoices };
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(503, "BILLING_UNAVAILABLE");
+  }
 }
 
 export function startServer(options = {}) {

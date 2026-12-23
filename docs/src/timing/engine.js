@@ -58,6 +58,15 @@ export function marketDate(now = new Date()) {
   return newYork(now).date;
 }
 
+// A date-only report uses the stated session. An instant with an explicit
+// offset can already be the next day at the investor's location.
+function observationDay(value) {
+  const day = dateKey(value);
+  if (!day || day === value) return day;
+  return Number.isFinite(Date.parse(value)) && /(?:Z|[+-]\d\d:\d\d)$/.test(value)
+    ? marketDate(new Date(value)) : null;
+}
+
 export function lastCompletedSession(now = new Date()) {
   const t = new Date(now);
   if (!Number.isFinite(t.getTime())) return null;
@@ -193,13 +202,13 @@ function quoteFor(report, market, last, utcToday) {
   const original = report.metadata?.franklinV3Report?.marketPrice || report.marketPrice;
   const result = {
     price: original?.value ?? report.fairValueSummary?.currentPrice,
-    asOf: dateKey(original?.asOf) || dateKey(report.analysisDate), priceSource: "report"
+    asOf: observationDay(original?.asOf) || observationDay(report.analysisDate), priceSource: "report"
   };
   if (!isPrice(result.price)) result.price = null;
   if (!utcToday) return result;
   if (last && (!result.asOf || last.date >= result.asOf)) Object.assign(result, { price: last.close, asOf: last.date, priceSource: "market" });
   for (const [priceSource, q] of [["manual", report.metadata?.ownerMarketPriceOverride], ["quote", market?.quote]]) {
-    const asOf = dateKey(q?.asOf), price = q?.value ?? q?.price;
+    const asOf = observationDay(q?.asOf), price = q?.value ?? q?.price;
     if (priceSource === "manual" && q?.sourceType !== "User Provided") continue;
     if (!asOf || asOf > utcToday || !isPrice(price) || (result.asOf && asOf < result.asOf)) continue;
     Object.assign(result, { price, asOf, priceSource });
@@ -222,7 +231,8 @@ function hasCut(report, today) {
 // number of shares than the research. Match the original observation on its
 // own date. Never infer a conversion factor from the latest price movement.
 function matchesPriceBasis(original, bars) {
-  const anchor = bars.find(bar => bar.date === dateKey(original.asOf));
+  const day = observationDay(original.asOf);
+  const anchor = bars.find(bar => bar.date === day);
   if (!anchor || !isPrice(original.value)) return false;
   const tolerance = Math.min(0.005, original.value * 0.001) + 1e-9;
   if (original.priceType === "LAST_CLOSE") return Math.abs(anchor.close - original.value) <= tolerance;
@@ -272,8 +282,8 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
   const benchmark = history(market?.benchmarkBars, end, false);
   const data = bars.length >= ENTRY_POLICY.minBars ? indicatorsAt(bars, sector, benchmark) : {};
   result.indicators = data;
-  const analysisDate = dateKey(report.analysisDate);
-  const reviewed = dateKey(readiness?.asOfDate || report.analysisDate);
+  const analysisDate = observationDay(report.analysisDate);
+  const reviewed = observationDay(readiness?.asOfDate || report.analysisDate);
   const decisionDate = reviewed > analysisDate ? reviewed : analysisDate;
   if (!ticker || readiness?.status !== "verified" || !base || report.metadata?.importMethod === "quarterly_earnings_lite") {
     return finish(readiness?.status === "blocked" ? "blocked" : "review",
@@ -287,6 +297,10 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
   }
   if (decisionDate > today) {
     return finish("review", "لم يبدأ يوم التقييم بعد في نيويورك. راجع التاريخ أو انتظر بدء اليوم هناك.", "The valuation is dated ahead of New York. Check the date or wait until that day begins there.");
+  }
+  if ([report.analysisDate, readiness.asOfDate, original?.asOf].some(v =>
+      typeof v === "string" && v.includes("T") && Date.parse(v) > time.getTime())) {
+    return finish("review", "وقت التقييم أو السعر لم يحن بعد. تحقّق من توقيت المصدر.", "The report or quote timestamp is in the future. Verify the source time.");
   }
   if ([analysisDate, reviewed].some(d => daysBetween(today, d) > ENTRY_POLICY.reportDays)) {
     return finish("review", "تجاوز عمر التقييم 100 يوم. حدّث التحليل.", "The valuation is older than 100 days. Refresh the report.");
@@ -307,7 +321,7 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
   if (["REDUCE", "SELL"].includes(action)) {
     // With no structured exit condition it is unsafe to refresh an old sell
     // decision by merely displaying a new price. Preserve the dated opinion.
-    if (original && (dateKey(original.asOf) !== end || quote.asOf !== end || price !== original.value ||
+    if (original && (observationDay(original.asOf) !== end || quote.asOf !== end || price !== original.value ||
         original.priceType !== "LAST_CLOSE")) {
       return finish("review", "البيع أو التخفيف رأي سابق. أعد فحص مبرراته على أساس آخر إغلاق.", "The exit opinion belongs to a prior observation. Reassess the rationale at the latest close.");
     }
