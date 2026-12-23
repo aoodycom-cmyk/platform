@@ -1,5 +1,7 @@
 # Production Security Review
 
+> **Historical scope** — This review and its file hashes describe the original version 10 packaging. See [deployment notes](PRODUCTION_DEPLOYMENT.md) for current private access, local data retention and outstanding acceptance checks.
+
 ## Summary
 
 Version 10.0.0 prepares Franklin Research for private production deployment. The browser no longer asks for, stores, or sends FMP/OpenAI keys. The Node server owns provider access and returns sanitized responses.

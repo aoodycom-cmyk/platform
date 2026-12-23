@@ -10,6 +10,10 @@ bootFranklin();
 
 async function bootFranklin() {
   const cloud = await loadOptional("./cloud/franklinCloud.js", "Franklin Cloud");
+  if (document.documentElement.hasAttribute("data-franklin-private")) {
+    const gate = await import("./privateGate.js");
+    if (!gate.installPrivateGate(cloud.signOutCloud)) return;
+  }
   let cloudBootstrapError = null;
   try {
     await cloud.bootstrapAuditSnapshot?.();
@@ -78,7 +82,14 @@ function bindWorkspace(workspace) {
     document.body.replaceChildren();
     delete window.__equityResearchStore;
     try { sessionStorage.removeItem("quarterlyEarningsEntryContext"); } catch { /* unavailable */ }
-    window.location.reload();
+    const revocation = event.type === "franklin:account-change" && event.detail?.beforeReload;
+    if (revocation) {
+      document.body.textContent = "جارٍ تسجيل الخروج…";
+      // A reload can abort the preflight of a cross-origin logout request.
+      // The workspace is already closed while the server responds.
+      void Promise.race([revocation, new Promise(resolve => setTimeout(resolve, 4500))])
+        .then(() => window.location.reload());
+    } else window.location.reload();
   }
   window.addEventListener("franklin:account-change", check, true);
   window.addEventListener("storage", check, true);

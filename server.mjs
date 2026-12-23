@@ -268,6 +268,10 @@ async function sendFile(response, filePath, { env, publicDir } = {}) {
     "Cache-Control": "private, no-store",
     "Vary": "Cookie"
   };
+  if (relative === "index.html") {
+    // Only an authenticated private app document offers a server session lock.
+    body = Buffer.from(body.toString("utf8").replace("<html ", "<html data-franklin-private "));
+  }
   if (relative === "index.html" || relative === "rescue.html") {
     // These two files are immutable trusted templates with no interpolated data.
     // Permit their exact classic scripts while retaining the ban on handlers.

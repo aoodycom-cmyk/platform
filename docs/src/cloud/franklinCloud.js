@@ -40,7 +40,8 @@ function transient(error) {
 }
 
 let authAttempt = 0;
-function saveSession(session) {
+function saveSession(session, beforeReload) {
+  if (session && globalThis.window?.__FRANKLIN_PRIVATE_LOCKED) throw new Error("ACCOUNT_CHANGED");
   const before = getCloudSession();
   if (!session) {
     localStorage.removeItem(SESSION_KEY);
@@ -51,7 +52,9 @@ function saveSession(session) {
     localStorage.setItem(SESSION_KEY, JSON.stringify({ ...session, expires_at: expiresAt }));
   }
   if (accountId(before) !== accountId(session) || before?.franklinLogin !== session?.franklinLogin) {
-    globalThis.window?.dispatchEvent?.(new Event("franklin:account-change"));
+    globalThis.window?.dispatchEvent?.(beforeReload
+      ? new CustomEvent("franklin:account-change", { detail: { beforeReload } })
+      : new Event("franklin:account-change"));
   }
 }
 
@@ -167,18 +170,22 @@ export async function ensureCloudSession() {
   return null;
 }
 
+async function revokeLocalSession(session) {
+  if (!session?.access_token) return;
+  const { url, key } = config();
+  await fetch(`${url}/auth/v1/logout?scope=local`, {
+    method: "POST", keepalive: true, signal: globalThis.AbortSignal?.timeout?.(4000),
+    headers: { apikey: key, Authorization: `Bearer ${session.access_token}` }
+  });
+}
+
 export async function signOutCloud() {
   ++authAttempt;
-  const session = getCloudSession();
-  // Invalidate locally before the first await, even with an unreachable server.
-  saveSession(null);
-  if (session?.access_token) {
-    const { url, key } = config();
-    await fetch(`${url}/auth/v1/logout?scope=local`, {
-      method: "POST", keepalive: true,
-      headers: { apikey: key, Authorization: `Bearer ${session.access_token}` }
-    }).catch(() => undefined);
-  }
+  // Start revocation before dispatching a potentially navigating event.
+  // Retire credentials and the workspace synchronously, even when offline.
+  const revocation = revokeLocalSession(getCloudSession()).catch(() => {});
+  saveSession(null, revocation);
+  await revocation;
 }
 
 async function authedFetch(path, options = {}, scope = accountStorage()) {
@@ -258,26 +265,44 @@ export async function saveCloudState(snapshot, options = {}) {
     throw new Error("LOCAL_STATE_CHANGED");
   }
   const task = { scope, raw, overwrite: Boolean(options.allowDestructiveOverwrite) };
-  task.promise = uploadState(scope, raw, candidate, options)
+  // Capture the revision before queuing. A second tab resuming this same
+  // edit must acknowledge the first tab's write, not increment it again.
+  const expectedRevision = getMeta(scope).revision ?? 0;
+  const upload = () => uploadState(scope, raw, candidate, options, expectedRevision);
+  const locks = globalThis.window?.navigator?.locks;
+  task.promise = (locks?.request ? locks.request("franklin-cloud-save:" + scope.owner, upload) : upload())
     .finally(() => { if (saving === task) saving = undefined; });
   saving = task;
   return task.promise;
 }
 
-async function uploadState(scope, raw, candidate, options) {
-  const expectedRevision = getMeta(scope).revision ?? 0;
-  try {
-    const remote = await loadCloudState(scope);
-    requireOwner(scope);
-    if ((remote?.revision ?? 0) !== expectedRevision) {
-      if (remote?.revision === expectedRevision + 1 && remote.device_id &&
-          remote.device_id === scope.getItem(DEVICE_KEY) && scope.getItem(STATE_KEY) === raw &&
-          (getMeta(scope).revision ?? 0) === expectedRevision &&
-          sameJson(JSON.parse(JSON.stringify(candidate)), remote.state)) {
-        return confirmSave(scope, { revision: remote.revision, updated_at: remote.updated_at }, raw);
-      }
+async function uploadState(scope, raw, candidate, options, expectedRevision) {
+  function confirmExactCopy(remote) {
+    const revision = getMeta(scope).revision ?? 0;
+    if (remote?.revision !== expectedRevision + 1 || !remote.device_id ||
+        remote.device_id !== scope.getItem(DEVICE_KEY) ||
+        (revision !== expectedRevision && revision !== remote.revision) ||
+        !sameJson(JSON.parse(JSON.stringify(candidate)), remote.state)) {
       throw new Error("REVISION_CONFLICT");
     }
+    if (scope.getItem(STATE_KEY) !== raw) throw new Error("LOCAL_STATE_CHANGED");
+    return confirmSave(scope, { revision: remote.revision, updated_at: remote.updated_at }, raw);
+  }
+
+  try {
+    requireOwner(scope);
+    if (scope.getItem(STATE_KEY) !== raw) throw new Error("LOCAL_STATE_CHANGED");
+    let remote;
+    try {
+      remote = await loadCloudState(scope);
+    } catch (error) {
+      // A sibling tab may have advanced local metadata while this GET was
+      // in flight. Never confirm the stale response itself.
+      if (error?.message !== "REVISION_CONFLICT" || getMeta(scope).revision !== expectedRevision + 1) throw error;
+      return confirmExactCopy(await loadCloudState(scope));
+    }
+    requireOwner(scope);
+    if ((remote?.revision ?? 0) !== expectedRevision) return confirmExactCopy(remote);
     if (!options.allowDestructiveOverwrite && remote) {
       const guard = shouldBlockCloudPush(candidate, migrateFranklinState(remote.state).state);
       if (guard.blocked) {
@@ -287,18 +312,33 @@ async function uploadState(scope, raw, candidate, options) {
       }
     }
     if (scope.getItem(STATE_KEY) !== raw) throw new Error("LOCAL_STATE_CHANGED");
-    const result = await authedFetch("/rest/v1/rpc/franklin_save_state", {
-      method: "POST",
-      body: JSON.stringify({
-        p_expected_revision: expectedRevision,
-        p_state: candidate,
-        p_device_id: deviceId(scope)
-      })
-    }, scope);
+    let result;
+    try {
+      result = await authedFetch("/rest/v1/rpc/franklin_save_state", {
+        method: "POST",
+        body: JSON.stringify({
+          p_expected_revision: expectedRevision,
+          p_state: candidate,
+          p_device_id: deviceId(scope)
+        })
+      }, scope);
+    } catch (error) {
+      // On browsers without Web Locks, two tabs can reach the same RPC.
+      // Only an exact same-device copy can resolve a rejected revision.
+      if (!String(error?.message).includes("REVISION_CONFLICT")) throw error;
+      return confirmExactCopy(await loadCloudState(scope));
+    }
     requireOwner(scope);
     const row = Array.isArray(result) ? result[0] : result;
-    if (row?.revision !== expectedRevision + 1) throw new Error("INVALID_CLOUD_ACK");
-    if ((getMeta(scope).revision ?? 0) !== expectedRevision) throw new Error("REVISION_CONFLICT");
+    if (row?.revision == null) {
+      // A truncated successful response is inconclusive. Re-read once,
+      // never issue a second write based on an unreadable acknowledgement.
+      const latest = await loadCloudState(scope);
+      if ((latest?.revision ?? 0) === expectedRevision) throw new Error("INVALID_CLOUD_ACK");
+      return confirmExactCopy(latest);
+    }
+    if (row.revision !== expectedRevision + 1 || (Array.isArray(result) && result.length !== 1)) throw new Error("INVALID_CLOUD_ACK");
+    if ((getMeta(scope).revision ?? 0) !== expectedRevision) return confirmExactCopy(await loadCloudState(scope));
     return confirmSave(scope, row, raw);
   } catch (error) {
     scope.assertCurrent();
@@ -515,6 +555,11 @@ async function renderAuditRows(panel) {
   }));
 }
 
+function privateLockButton() {
+  return document.documentElement?.hasAttribute("data-franklin-private")
+    ? '<button type="button" data-private-lock>قفل فرانكلين على هذا الجهاز</button>' : "";
+}
+
 // Never display an unclaimed pre-upgrade workspace as the result of logout.
 // Its files stay local and can only be brought into a login by explicit import.
 export function showOfflineChoice(root) {
@@ -527,6 +572,7 @@ export function showOfflineChoice(root) {
       <div class="franklin-cloud-actions">
         <button type="button" data-cloud-login data-primary="true">تسجيل الدخول أو إنشاء حساب</button>
         <button type="button" data-open-offline>فتح مساحة الجهاز المحلية دون مزامنة</button>
+        ${privateLockButton()}
       </div>
     </section>
   </main>`;
@@ -558,7 +604,8 @@ async function buildPanel() {
         <button type="button" data-cloud-sync data-primary="true">مزامنة الآن</button>
         <button type="button" data-cloud-restore>تنزيل النسخة السحابية لهذا الجهاز</button>
         <button type="button" data-cloud-audit>إنشاء رابط فحص لمدة 24 ساعة</button>
-        <button type="button" data-cloud-signout>تسجيل الخروج من هذا الجهاز</button>
+        <button type="button" data-cloud-signout>تسجيل الخروج من الحساب السحابي</button>
+        ${privateLockButton()}
       </div>
       <div data-audit-list></div>
     ` : `
@@ -570,6 +617,7 @@ async function buildPanel() {
       <div class="franklin-cloud-actions">
         <button type="button" data-cloud-signin data-primary="true">تسجيل الدخول</button>
         <button type="button" data-cloud-signup>إنشاء حساب</button>
+        ${privateLockButton()}
       </div>
     `}
   </section>`;
@@ -650,7 +698,7 @@ export function mountCloudControls(store) {
   if (window.__FRANKLIN_AUDIT_MODE?.readOnly) {
     const banner = document.createElement("div");
     banner.className = "franklin-cloud-audit-banner";
-    banner.innerHTML = `وضع فحص Franklin — قراءة فقط — ينتهي <bdi dir="ltr">${h(new Date(window.__FRANKLIN_AUDIT_MODE.expiresAt).toLocaleString())}</bdi><button type="button">خروج</button>`;
+    banner.innerHTML = `وضع فحص Franklin — قراءة فقط — ينتهي <bdi dir="ltr">${h(new Date(window.__FRANKLIN_AUDIT_MODE.expiresAt).toLocaleString())}</bdi><button type="button">خروج</button>${privateLockButton()}`;
     banner.querySelector("button").addEventListener("click", () => {
       history.replaceState(null, "", `${location.pathname}${location.search}`);
       window.location.reload();

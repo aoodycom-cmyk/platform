@@ -29,6 +29,8 @@ test("private app and recovery page permit only exact bootstrap scripts and neve
   };
   const guest = await get("/");
   assert.equal(guest.body, await readSource("login.html"));
+  assert.doesNotMatch(guest.body, /data-franklin-private/);
+  assert.doesNotMatch(await readSource("index.html"), /data-franklin-private/);
   assert.match(guest.csp, /script-src 'self';/);
   const login = await fetch(origin + "/api/login", {
     method: "POST", headers: { "content-type": "application/json" },
@@ -40,6 +42,7 @@ test("private app and recovery page permit only exact bootstrap scripts and neve
   const cookie = session.split(";")[0];
   for (const [path, count] of [["/", 2], ["/rescue.html", 1]]) {
     const { body, csp } = await get(path, cookie);
+    if (path === "/") assert.match(body, /<html data-franklin-private /);
     const hashes = Array.from(body.matchAll(/<script>([\s\S]*?)<\/script>/g), ([, source]) =>
       "'sha256-" + createHash("sha256").update(source.replace(/\r\n?/g, "\n")).digest("base64") + "'");
     assert.equal(hashes.length, count);

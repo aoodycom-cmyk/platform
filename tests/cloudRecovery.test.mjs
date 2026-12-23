@@ -57,7 +57,9 @@ async function fixture(t) {
     if (url.includes("franklin_user_state?")) {
       api.readCount++;
       if (api.offline) throw new TypeError("Failed to fetch");
-      return Response.json(api.rows.has(owner) ? [api.rows.get(owner)] : []);
+      const response = Response.json(api.rows.has(owner) ? [api.rows.get(owner)] : []);
+      if (api.delayRead) await api.delayRead;
+      return response;
     }
     assert.ok(url.endsWith("/rpc/franklin_save_state"));
     const { p_expected_revision: revision, p_state: state, p_device_id: device_id } = JSON.parse(opts.body);
@@ -69,6 +71,7 @@ async function fixture(t) {
     }
     api.rows.set(owner, { revision: revision + 1, state, device_id });
     if (api.loseAck) throw new TypeError("Network error");
+    if (api.ack) return api.ack(api.rows.get(owner));
     return Response.json([{ revision: revision + 1 }]);
   };
   await signInCloud("a", "fixture");
@@ -231,4 +234,106 @@ test("restore rejects an older response than a previously observed cloud revisio
   assert.equal(meta().observedRevision, 4);
   assert.equal(meta().pending, true);
   assert.deepEqual(api.writes, []);
+});
+
+for (const withLocks of [true, false]) test("same-owner tabs resume the same edit without a false conflict, Web Locks " + withLocks, async t => {
+  const api = await fixture(t);
+  // Separate module instances model browser tabs with shared account storage.
+  const other = await import("../src/cloud/franklinCloud.js?other-tab");
+  if (withLocks) {
+    let queue = Promise.resolve();
+    window.navigator = { locks: { request(name, fn) {
+      assert.equal(name, "franklin-cloud-save:a");
+      return queue = queue.then(fn);
+    } } };
+  }
+  const edit = open();
+  edit("pending");
+  const post = Promise.withResolvers();
+  api.delay = post.promise;
+  other.bindCloudSync(createStore());
+  online();
+  await api.tick(1);
+  assert.equal(api.writes.length, withLocks ? 1 : 2);
+  post.resolve();
+  await api.tick(1);
+  assert.equal(api.rows.get("a").revision, 1);
+  assert.equal(meta().pending, false);
+  assert.equal(meta().syncStatus, "synced");
+  assert.deepEqual(api.errors, []);
+  edit("next");
+  await api.tick(1800);
+  assert.equal(api.rows.get("a").revision, 2);
+  assert.equal(api.rows.get("a").state.manualInputs.notes, "next");
+});
+
+test("a delayed preflight in another tab cannot undo an exact acknowledgement", async t => {
+  const api = await fixture(t);
+  const other = await import("../src/cloud/franklinCloud.js?other-tab");
+  open()("same edit");
+  const delayed = Promise.withResolvers();
+  api.delayRead = delayed.promise;
+  const pending = other.saveCloudState();
+  await api.tick(1);
+  api.delayRead = null;
+  await saveCloudState();
+  delayed.resolve();
+  assert.equal((await pending).revision, 1);
+  assert.equal(meta().syncStatus, "synced");
+  assert.equal(api.writes.length, 1);
+});
+
+test("a truncated successful RPC receipt is verified with one read, never a second write", async t => {
+  const api = await fixture(t);
+  api.ack = () => new Response('[{"revision":');
+  open()("persisted");
+  await api.tick(1800);
+  assert.equal(api.readCount, 2);
+  assert.equal(meta().revision, 1);
+  assert.equal(meta().pending, false);
+  assert.deepEqual(api.errors, []);
+  await api.tick(60_000);
+  assert.equal(api.writes.length, 1);
+});
+
+for (const field of ["state", "device", "revision", "invalid"]) test("missing receipt cannot acknowledge unrelated " + field, async t => {
+  const api = await fixture(t);
+  api.ack = remote => {
+    if (field === "state") remote.state.manualInputs.notes = "different edit";
+    if (field === "device") remote.device_id = "another-device";
+    if (field === "revision") remote.revision++;
+    if (field === "invalid") remote.state = null;
+    return new Response("");
+  };
+  open()("original");
+  await api.tick(1800);
+  assert.equal(meta().revision, undefined);
+  assert.equal(meta().pending, true);
+  assert.equal(meta().lastError, field === "invalid" ? "INVALID_CLOUD_STATE" : "REVISION_CONFLICT");
+  assert.equal(api.errors[0].retryable, false);
+  await api.tick(60_000);
+  assert.equal(api.writes.length, 1);
+  assert.equal(api.readCount, 2);
+  assert.equal(JSON.parse(accountStorage().getItem(STATE_KEY)).manualInputs.notes, "original");
+});
+
+test("cloud signout retires the local session now and lets the host await revocation before reload", async t => {
+  await fixture(t);
+  let release, beforeReload;
+  globalThis.fetch = async url => {
+    assert.ok(url.endsWith("/auth/v1/logout?scope=local"));
+    await new Promise(resolve => { release = resolve; });
+    return new Response(null, { status: 204 });
+  };
+  window.addEventListener("franklin:account-change", event => { beforeReload = event.detail?.beforeReload; });
+  const done = signOutCloud();
+  assert.equal(getCloudSession(), null);
+  assert.ok(beforeReload instanceof Promise);
+  let settled = false;
+  beforeReload.then(() => { settled = true; });
+  await Promise.resolve();
+  assert.equal(settled, false);
+  release();
+  await done;
+  assert.equal(settled, true);
 });
