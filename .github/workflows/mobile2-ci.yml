@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [feat/franklin-mobile-2]
+    branches: [feat/franklin-mobile-2, fix/franklin-dec23-audit]
 
 permissions:
   contents: read
