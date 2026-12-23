@@ -21,6 +21,15 @@ function dateKey(input) {
   return Number.isFinite(Date.parse(date)) && iso(Date.parse(date)) === date ? date : null;
 }
 
+export function validEarningsDate(value) {
+  return typeof value === "string" && value === dateKey(value);
+}
+
+// The same calendar rule applies at observation and at the next eligible open.
+export function earningsHold(earningsDate, day) {
+  return validEarningsDate(earningsDate) && daysBetween(earningsDate, day) <= ENTRY_POLICY.earningsBufferDays;
+}
+
 function newYork(now) {
   const p = Object.fromEntries(ny.formatToParts(now).map(part => [part.type, part.value]));
   return { date: [p.year, p.month, p.day].join("-"), hour: Number(p.hour) };
@@ -187,6 +196,7 @@ function quoteFor(report, market, last, utcToday) {
     asOf: dateKey(original?.asOf) || dateKey(report.analysisDate), priceSource: "report"
   };
   if (!isPrice(result.price)) result.price = null;
+  if (!utcToday) return result;
   if (last && (!result.asOf || last.date >= result.asOf)) Object.assign(result, { price: last.close, asOf: last.date, priceSource: "market" });
   for (const [priceSource, q] of [["manual", report.metadata?.ownerMarketPriceOverride], ["quote", market?.quote]]) {
     const asOf = dateKey(q?.asOf), price = q?.value ?? q?.price;
@@ -202,10 +212,22 @@ function hasCut(report, today) {
   return report.guidance?.some?.(row => row?.direction === "lowered") ||
     (Array.isArray(rows) && rows.some(r => {
       const date = dateKey(r?.updatedSnapshotDate);
-      return r?.comparable === true && ["consensus", "guidance"].includes(r.kind) &&
-        ["eps", "revenue"].includes(r.metric) && r.trend === "down" &&
+      return ["consensus", "guidance"].includes(r?.kind) && ["eps", "revenue"].includes(r.metric) &&
+        (r.conflict === true || (r.comparable === true && r.trend === "down")) &&
         date && date <= today && daysBetween(today, date) <= 30;
     }));
+}
+
+// A split-adjusted history can be correct yet denominated in a different
+// number of shares than the research. Match the original observation on its
+// own date. Never infer a conversion factor from the latest price movement.
+function matchesPriceBasis(original, bars) {
+  const anchor = bars.find(bar => bar.date === dateKey(original.asOf));
+  if (!anchor || !isPrice(original.value)) return false;
+  const tolerance = Math.min(0.005, original.value * 0.001) + 1e-9;
+  if (original.priceType === "LAST_CLOSE") return Math.abs(anchor.close - original.value) <= tolerance;
+  return ["LIVE", "DELAYED"].includes(original.priceType) &&
+    original.value >= anchor.low - tolerance && original.value <= anchor.high + tolerance;
 }
 
 export function analyzeEntry({ report = {}, readiness, market, now = new Date() } = {}) {
@@ -217,21 +239,31 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
   const base = isPrice(report.fairValueSummary?.fairValueBase) ? report.fairValueSummary.fairValueBase : null;
   const valueCap = base ? base * (1 - ENTRY_POLICY.discount) : null;
   const ticker = symbol(report.company?.ticker);
+  const native = report.metadata?.franklinV3Report;
+  const original = native?.marketPrice || report.marketPrice;
+  const unit = native?.company?.securityUnit || native?.valuation?.current?.securityUnit;
+  const earningsDates = [report.presentation?.nextEarningsDate, market?.nextEarningsDate].filter(d => d != null && d !== "");
+  const earnings = earningsDates.filter(validEarningsDate).sort()[0] ?? null;
   const mismatch = market && (!ticker || ticker !== symbol(market.ticker) ||
     symbol(market.currency) !== "USD" || symbol(report.company?.currency || "USD") !== "USD" ||
+    (unit && (market.securityUnit || "share") !== unit) ||
     (market.benchmarkSymbol && symbol(market.benchmarkSymbol) !== "SPY") ||
     (market.sectorSymbol && [ticker, "SPY"].includes(symbol(market.sectorSymbol))) ||
     (market.priceBasis && market.priceBasis !== "SPLIT_ADJUSTED") || market.adjusted === false);
   const bars = mismatch || !end ? [] : history(market?.bars, end);
   const last = bars.at(-1);
-  const quote = quoteFor(report, mismatch ? null : market, last, end ? iso(time) : null);
+  const basisConflict = original && last && !matchesPriceBasis(original, bars);
+  const sameUnits = !mismatch && !basisConflict;
+  const quote = sameUnits ? quoteFor(report, market, last, end ? iso(time) : null)
+    : quoteFor(report, null, null, null);
   const { price } = quote;
   const result = {
-    ...quote, action, base, valueCap, technicalAsOf: last?.date ?? null,
-    marginPct: price && base ? (base - price) / base * 100 : null,
-    upsidePct: price && base ? (base / price - 1) * 100 : null,
+    ...quote, action, base, valueCap: sameUnits ? valueCap : null, technicalAsOf: last?.date ?? null,
+    nextEarningsDate: earnings,
+    marginPct: sameUnits && price && base ? (base - price) / base * 100 : null,
+    upsidePct: sameUnits && price && base ? (base / price - 1) * 100 : null,
     entryLow: null, entryHigh: null, invalidation: null, triggerDate: null, sessionsLeft: null,
-    indicators: {}, checks: { value: price && base ? price <= valueCap : null, trend: null,
+    indicators: {}, checks: { value: sameUnits && price && base ? price <= valueCap : null, trend: null,
       volume: null, sector: null, market: null, breakout: null }
   };
   const finish = (status, reason, reasonEn) => ({ ...result, status, reason, reasonEn });
@@ -248,18 +280,38 @@ export function analyzeEntry({ report = {}, readiness, market, now = new Date() 
       "يلزم تحليل مالي كامل ومتحقق منه قبل تقييم الدخول.", "Verify a complete financial report before considering entry.");
   }
   if (mismatch) {
-    return finish("blocked", "تحقق من رمز السهم والعملة وتعديل الأسعار للتجزئات.", "Check ticker, currency and split adjustments.");
+    return finish("blocked", "تحقق من رمز السهم والعملة ووحدة التداول وتعديل الأسعار للتجزئات.", "Check ticker, currency, security unit and split adjustments.");
   }
-  if (!today || [analysisDate, reviewed].some(d => !d || d > today || daysBetween(today, d) > ENTRY_POLICY.reportDays)) {
-    return finish("review", "تاريخ التقييم غير صالح أو تجاوز 100 يوم. حدّث التحليل.", "The valuation date is invalid or older than 100 days. Refresh the report.");
+  if (!today || !analysisDate || !reviewed) {
+    return finish("review", "تعذّر تحديد تاريخ التقييم. تحقّق من التاريخ.", "The valuation date is invalid. Check the report date.");
   }
-  const thesis = report.metadata?.franklinV3Report?.thesis?.status || report.metadata?.franklinV3?.thesisStatus;
-  if (thesis === "BROKEN" || ["REDUCE", "SELL"].includes(action)) {
+  if (decisionDate > today) {
+    return finish("review", "لم يبدأ يوم التقييم بعد في نيويورك. راجع التاريخ أو انتظر بدء اليوم هناك.", "The valuation is dated ahead of New York. Check the date or wait until that day begins there.");
+  }
+  if ([analysisDate, reviewed].some(d => daysBetween(today, d) > ENTRY_POLICY.reportDays)) {
+    return finish("review", "تجاوز عمر التقييم 100 يوم. حدّث التحليل.", "The valuation is older than 100 days. Refresh the report.");
+  }
+  if (basisConflict) {
+    return finish("review", "تعذرت مطابقة سعر التقرير مع الجلسة نفسها. تحقّق من التجزئات ووحدة السهم قبل المقارنة.", "Cannot reconcile the report price to the same session. Check splits and the security unit before comparing.");
+  }
+  const thesis = native?.thesis?.status || report.metadata?.franklinV3?.thesisStatus;
+  if (thesis === "BROKEN") {
     return finish("invalidated", "التقرير يلغي مبررات الدخول. راجع الفرضية الاستثمارية.", "The research no longer supports entry. Revisit the thesis.");
   }
-  const earnings = dateKey(report.presentation?.nextEarningsDate || market?.nextEarningsDate);
-  if (earnings && daysBetween(earnings, today) <= ENTRY_POLICY.earningsBufferDays) {
+  if (earningsDates.some(d => d !== earnings)) {
+    return finish("review", "موعد النتائج غير صالح أو يختلف بين المصدرين. تحقّق منه قبل التداول.", "Invalid or conflicting earnings dates. Verify the announcement date before trading.");
+  }
+  if (earningsHold(earnings, today)) {
     return finish("review", "موعد النتائج قريب أو مضى. راجع الإعلان وحدّث التقييم والموعد.", "Earnings are near or overdue. Review results and refresh the report and date.");
+  }
+  if (["REDUCE", "SELL"].includes(action)) {
+    // With no structured exit condition it is unsafe to refresh an old sell
+    // decision by merely displaying a new price. Preserve the dated opinion.
+    if (original && (dateKey(original.asOf) !== end || quote.asOf !== end || price !== original.value ||
+        original.priceType !== "LAST_CLOSE")) {
+      return finish("review", "البيع أو التخفيف رأي سابق. أعد فحص مبرراته على أساس آخر إغلاق.", "The exit opinion belongs to a prior observation. Reassess the rationale at the latest close.");
+    }
+    return finish("invalidated", "التقرير لا يدعم الدخول عند هذا السعر.", "The research does not support entry at this price.");
   }
   if (thesis === "WEAKENED" || report.requirementsAssessment?.overallStatus === "FAILED" || hasCut(report, today)) {
     return finish("review", "راجع تراجع الفرضية أو التوقعات قبل الدخول.", "Review weaker business evidence or lower estimates before entry.");

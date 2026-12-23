@@ -11,7 +11,8 @@ export function auditVerifiedProjection(report = {}) {
   });
   const fields = [
     "company", "analysisDate", "fairValueSummary", "decision", "dataQuality.score", "valuationResults",
-    "valuationMethodology", "forecastAssumptions", "scenarios"
+    "valuationMethodology", "forecastAssumptions", "scenarios",
+    "guidance", "estimateRevisions.rows", "requirementsAssessment.overallStatus", "thesis.status"
   ];
   const findings = fields.filter((field) => !equal(read(report, field), read(expected, field))).map((field) => ({
     code: "VERIFIED_PROJECTION_MISMATCH", field, status: "BLOCKED",

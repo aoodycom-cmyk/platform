@@ -42,6 +42,7 @@ function collectFactors(engines) {
 }
 
 function summaryText({ company, valuation, decision, dataCompleteness }) {
+  if (valuation.blocked) return valuation.blocked;
   if (decision.status === "INSUFFICIENT_DATA") {
     return `${company.ticker} is held at HOLD because the platform needs more data before issuing an actionable Buy or Sell recommendation. Data completeness is ${dataCompleteness.score}/100.`;
   }

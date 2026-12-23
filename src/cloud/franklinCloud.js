@@ -1,3 +1,4 @@
+import { accountId, accountStorage, SESSION_KEY, STATE_KEY, storedSession } from "../state/accountScope.js";
 import {
   createLocalStateBackup,
   migrateFranklinState,
@@ -6,11 +7,9 @@ import {
   validateRestoredCandidate
 } from "../state/migration.js";
 
-const STATE_KEY = "equityResearchV4State";
-const SESSION_KEY = "franklinSupabaseSessionV1";
+const OFFLINE_GATE = "franklinChooseOfflineWorkspaceV1";
 const META_KEY = "franklinCloudMetaV1";
 const DEVICE_KEY = "franklinCloudDeviceIdV1";
-const RESTORE_BACKUP_KEY = "franklinPreCloudRestoreBackupV1";
 const AUDIT_DEFAULT_HOURS = 24;
 
 function config() {
@@ -32,54 +31,63 @@ function apiError(payload, fallback) {
   return new Error(payload?.msg || payload?.message || payload?.error_description || payload?.error || fallback);
 }
 
+let authAttempt = 0;
 function saveSession(session) {
-  const before = getCloudSession()?.user?.id;
+  const before = getCloudSession();
   if (!session) {
     localStorage.removeItem(SESSION_KEY);
   } else {
+    if (!accountId(session) || !session.access_token) throw new Error("AUTH_REQUIRED");
+    if (localStorage.getItem(STATE_KEY) !== null) localStorage.setItem(OFFLINE_GATE, "1");
     const expiresAt = session.expires_at || (Math.floor(Date.now() / 1000) + Number(session.expires_in || 3600));
     localStorage.setItem(SESSION_KEY, JSON.stringify({ ...session, expires_at: expiresAt }));
   }
-  if (before !== session?.user?.id) globalThis.window?.dispatchEvent?.(new Event("franklin:account-change"));
+  if (accountId(before) !== accountId(session) || before?.franklinLogin !== session?.franklinLogin) {
+    globalThis.window?.dispatchEvent?.(new Event("franklin:account-change"));
+  }
 }
 
 export function getCloudSession() {
-  return parseJson(localStorage.getItem(SESSION_KEY), null);
+  return storedSession();
 }
 
-function saveMeta(patch) {
-  const current = parseJson(localStorage.getItem(META_KEY), {}) || {};
-  const next = { ...current, ...patch };
-  localStorage.setItem(META_KEY, JSON.stringify(next));
+function requireOwner(scope) {
+  scope.assertCurrent();
+  if (!scope.owner || globalThis.window?.__FRANKLIN_AUDIT_MODE?.readOnly) throw new Error("AUTH_REQUIRED");
+}
+
+function saveMeta(scope, patch) {
+  const next = { ...getMeta(scope), ...patch };
+  scope.setItem(META_KEY, JSON.stringify(next));
   return next;
 }
 
-function getMeta() {
-  return parseJson(localStorage.getItem(META_KEY), {}) || {};
+function getMeta(scope) {
+  return parseJson(scope.getItem(META_KEY), {}) || {};
 }
 
-function deviceId() {
-  let value = localStorage.getItem(DEVICE_KEY);
+function deviceId(scope) {
+  let value = scope.getItem(DEVICE_KEY);
   if (value) return value;
-  value = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  localStorage.setItem(DEVICE_KEY, value);
+  value = crypto.randomUUID();
+  scope.setItem(DEVICE_KEY, value);
   return value;
 }
 
-function localSnapshot() {
-  const state = parseJson(localStorage.getItem(STATE_KEY), {});
-  return migrateFranklinState(state && typeof state === "object" && !Array.isArray(state) ? state : {}).state;
+function localSnapshot(scope) {
+  requireOwner(scope);
+  const raw = scope.getItem(STATE_KEY);
+  const state = raw === null ? {} : parseJson(raw);
+  if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("INVALID_LOCAL_STATE");
+  return migrateFranklinState(state).state;
 }
 
-async function authRequest(path, body) {
+async function authRequest(path, body, signal) {
   const { url, key } = config();
   const response = await fetch(`${url}${path}`, {
     method: "POST",
-    headers: {
-      apikey: key,
-      "Content-Type": "application/json",
-      Accept: "application/json"
-    },
+    headers: { apikey: key, "Content-Type": "application/json", Accept: "application/json" },
+    signal,
     body: JSON.stringify(body)
   });
   const payload = await response.json().catch(() => ({}));
@@ -87,60 +95,83 @@ async function authRequest(path, body) {
   return payload;
 }
 
-export async function signUpCloud(email, password) {
-  const payload = await authRequest("/auth/v1/signup", { email: String(email || "").trim(), password: String(password || "") });
-  if (payload.access_token) saveSession(payload);
-  return payload;
-}
-
-export async function signInCloud(email, password) {
-  const payload = await authRequest("/auth/v1/token?grant_type=password", {
+async function authenticate(path, email, password) {
+  const attempt = ++authAttempt;
+  const scope = accountStorage();
+  const payload = await authRequest(path, {
     email: String(email || "").trim(),
     password: String(password || "")
   });
-  saveSession(payload);
+  scope.assertCurrent();
+  if (attempt !== authAttempt) throw new Error("ACCOUNT_CHANGED");
+  if (payload.access_token) saveSession({ ...payload, franklinLogin: crypto.randomUUID() });
+  else if (path !== "/auth/v1/signup") throw new Error("AUTH_REQUIRED");
   return payload;
 }
 
+export function signUpCloud(email, password) {
+  return authenticate("/auth/v1/signup", email, password);
+}
+
+export function signInCloud(email, password) {
+  return authenticate("/auth/v1/token?grant_type=password", email, password);
+}
+
+let refreshing;
 export async function refreshCloudSession() {
+  const scope = accountStorage();
   const current = getCloudSession();
-  if (!current?.refresh_token) return null;
-  const payload = await authRequest("/auth/v1/token?grant_type=refresh_token", { refresh_token: current.refresh_token });
-  saveSession({ ...current, ...payload });
-  return getCloudSession();
+  if (!current?.refresh_token || !scope.owner) return null;
+  if (refreshing?.scope.current()) return refreshing.promise;
+  const task = { scope };
+  task.promise = (async () => {
+    const payload = await authRequest("/auth/v1/token?grant_type=refresh_token", { refresh_token: current.refresh_token }, globalThis.AbortSignal?.timeout?.(3500));
+    scope.assertCurrent();
+    if (getCloudSession()?.refresh_token !== current.refresh_token) return getCloudSession();
+    if (!payload.access_token || (payload.user && accountId(payload) !== scope.owner)) throw new Error("AUTH_REQUIRED");
+    saveSession({ ...current, ...payload, expires_at: payload.expires_at, franklinLogin: current.franklinLogin });
+    return getCloudSession();
+  })().finally(() => { if (refreshing === task) refreshing = undefined; });
+  refreshing = task;
+  return task.promise;
 }
 
 export async function ensureCloudSession() {
-  let session = getCloudSession();
-  if (!session?.access_token) return null;
-  const expiresAtMs = Number(session.expires_at || 0) * 1000;
-  if (!expiresAtMs || expiresAtMs - Date.now() < 90_000) {
-    try {
-      session = await refreshCloudSession();
-    } catch {
-      saveSession(null);
-      return null;
-    }
+  const session = getCloudSession();
+  if (!session) return null;
+  if (!session.access_token || !accountId(session)) {
+    saveSession(null);
+    return null;
   }
-  return session;
+  if (Number(session.expires_at) * 1000 - Date.now() >= 90_000) return session;
+  const scope = accountStorage();
+  try {
+    const refreshed = await refreshCloudSession();
+    if (refreshed && scope.current()) return refreshed;
+  } catch { /* Only the original session may be expired below. */ }
+  if (scope.current() && session.access_token === getCloudSession()?.access_token) saveSession(null);
+  return null;
 }
 
 export async function signOutCloud() {
-  const session = await ensureCloudSession();
+  ++authAttempt;
+  const session = getCloudSession();
+  // Invalidate locally before the first await, even with an unreachable server.
+  saveSession(null);
   if (session?.access_token) {
     const { url, key } = config();
     await fetch(`${url}/auth/v1/logout`, {
-      method: "POST",
+      method: "POST", keepalive: true,
       headers: { apikey: key, Authorization: `Bearer ${session.access_token}` }
     }).catch(() => undefined);
   }
-  saveSession(null);
-  localStorage.removeItem(META_KEY);
 }
 
-async function authedFetch(path, options = {}) {
+async function authedFetch(path, options = {}, scope = accountStorage()) {
+  requireOwner(scope);
   const session = await ensureCloudSession();
-  if (!session?.access_token) throw new Error("AUTH_REQUIRED");
+  requireOwner(scope);
+  if (!session?.access_token || accountId(session) !== scope.owner) throw new Error("AUTH_REQUIRED");
   const { url, key } = config();
   const response = await fetch(`${url}${path}`, {
     ...options,
@@ -153,62 +184,71 @@ async function authedFetch(path, options = {}) {
     }
   });
   const text = await response.text();
+  requireOwner(scope);
   const payload = text ? parseJson(text, { message: text }) : null;
   if (!response.ok) throw apiError(payload, `CLOUD_${response.status}`);
   return payload;
 }
 
-export async function loadCloudState() {
-  const rows = await authedFetch("/rest/v1/franklin_user_state?select=state,revision,updated_at,device_id&limit=1");
-  const row = Array.isArray(rows) ? rows[0] : null;
-  if (row) saveMeta({ revision: Number(row.revision || 0), lastRemoteUpdatedAt: row.updated_at || null });
+export async function loadCloudState(scope = accountStorage(), options = {}) {
+  const rows = await authedFetch("/rest/v1/franklin_user_state?select=state,revision,updated_at,device_id&limit=1", options, scope);
+  requireOwner(scope);
+  if (!Array.isArray(rows) || rows.length > 1) throw new Error("INVALID_CLOUD_STATE");
+  const row = rows[0] ?? null;
+  if (row && (!row.state || typeof row.state !== "object" || Array.isArray(row.state)
+      || !Number.isSafeInteger(row.revision) || row.revision < 1)) throw new Error("INVALID_CLOUD_STATE");
+  // Observing another device's revision is never acknowledgement of a local edit.
+  saveMeta(scope, { observedRevision: row?.revision ?? 0, lastRemoteUpdatedAt: row?.updated_at ?? null });
   return row;
 }
 
-export async function saveCloudState(snapshot = localSnapshot(), options = {}) {
-  const candidate = migrateFranklinState(snapshot).state;
-  if (!options.allowDestructiveOverwrite) {
-    const remote = await loadCloudState();
-    if (remote?.state) {
+export async function saveCloudState(snapshot, options = {}) {
+  const scope = accountStorage();
+  const raw = scope.getItem(STATE_KEY);
+  const candidate = localSnapshot(scope);
+  if (snapshot !== undefined && JSON.stringify(migrateFranklinState(snapshot).state) !== JSON.stringify(candidate)) {
+    throw new Error("SNAPSHOT_NOT_CURRENT");
+  }
+  const expectedRevision = getMeta(scope).revision ?? 0;
+  try {
+    const remote = await loadCloudState(scope);
+    requireOwner(scope);
+    if ((remote?.revision ?? 0) !== expectedRevision) throw new Error("REVISION_CONFLICT");
+    if (!options.allowDestructiveOverwrite && remote) {
       const guard = shouldBlockCloudPush(candidate, migrateFranklinState(remote.state).state);
       if (guard.blocked) {
-        saveMeta({
-          lastError: guard.reason,
-          blockedAt: new Date().toISOString(),
-          localReportCount: guard.local.reportCount,
-          remoteReportCount: guard.remote.reportCount
-        });
         const error = new Error(guard.reason);
         error.details = guard;
         throw error;
       }
     }
-  }
-  const meta = getMeta();
-  const expectedRevision = Number(meta.revision || 0);
-  try {
+    if (scope.getItem(STATE_KEY) !== raw) throw new Error("LOCAL_STATE_CHANGED");
     const result = await authedFetch("/rest/v1/rpc/franklin_save_state", {
       method: "POST",
       body: JSON.stringify({
         p_expected_revision: expectedRevision,
         p_state: candidate,
-        p_device_id: deviceId()
+        p_device_id: deviceId(scope)
       })
-    });
+    }, scope);
+    requireOwner(scope);
     const row = Array.isArray(result) ? result[0] : result;
-    saveMeta({
-      revision: Number(row?.revision || expectedRevision + 1),
+    if (row?.revision !== expectedRevision + 1) throw new Error("INVALID_CLOUD_ACK");
+    if ((getMeta(scope).revision ?? 0) !== expectedRevision) throw new Error("REVISION_CONFLICT");
+    saveMeta(scope, {
+      revision: row.revision,
       lastSyncedAt: new Date().toISOString(),
-      lastRemoteUpdatedAt: row?.updated_at || null,
+      lastRemoteUpdatedAt: row.updated_at || null,
       lastError: null
     });
     return row;
   } catch (error) {
+    scope.assertCurrent();
     if (String(error?.message || "").includes("REVISION_CONFLICT")) {
-      saveMeta({ lastError: "REVISION_CONFLICT", conflictAt: new Date().toISOString() });
+      saveMeta(scope, { lastError: "REVISION_CONFLICT", conflictAt: new Date().toISOString() });
       throw new Error("REVISION_CONFLICT");
     }
-    saveMeta({ lastError: String(error?.message || error), errorAt: new Date().toISOString() });
+    saveMeta(scope, { lastError: String(error?.message || error), errorAt: new Date().toISOString() });
     throw error;
   }
 }
@@ -221,22 +261,48 @@ export function cloudSyncFailureState(error) {
     message: code === "REVISION_CONFLICT"
       ? "Cloud revision conflict. No data was overwritten."
       : `Cloud sync failed: ${code}`,
-    retryable: code !== "AUTH_REQUIRED",
+    retryable: !["AUTH_REQUIRED", "REVISION_CONFLICT", "ACCOUNT_CHANGED"].includes(code),
     occurredAt: new Date().toISOString()
   };
 }
 
 export async function initializeCloudFromLocal() {
-  const remote = await loadCloudState();
+  const scope = accountStorage();
+  const remote = await loadCloudState(scope);
+  requireOwner(scope);
   if (remote) return { mode: "remote-exists", remote };
-  const row = await saveCloudState(localSnapshot());
+  if (!scope.getItem(STATE_KEY)) return { mode: "empty-account", remote: null };
+  const row = await saveCloudState();
   return { mode: "local-migrated", remote: row };
 }
 
+// A fresh signed-in workspace can start from its own remote copy. Never replace
+// an existing offline workspace or import a snapshot from an unrelated owner.
+export async function bootstrapCloudAccount() {
+  const signal = globalThis.AbortSignal?.timeout?.(4500);
+  if (accountId() && localStorage.getItem(STATE_KEY) !== null) localStorage.setItem(OFFLINE_GATE, "1");
+  const session = await ensureCloudSession();
+  if (!session) return;
+  const scope = accountStorage();
+  if (scope.owner !== accountId(session) || scope.getItem(STATE_KEY) !== null) return;
+  const remote = await loadCloudState(scope, { signal });
+  if (remote) installRemote(scope, remote, null);
+}
+
 export async function restoreCloudToThisDevice() {
-  const remote = await loadCloudState();
-  if (!remote?.state) throw new Error("NO_CLOUD_STATE");
-  const currentState = localSnapshot();
+  const scope = accountStorage();
+  const current = scope.getItem(STATE_KEY);
+  const remote = await loadCloudState(scope);
+  if (!remote) throw new Error("NO_CLOUD_STATE");
+  installRemote(scope, remote, current);
+  return remote;
+}
+
+function installRemote(scope, remote, current) {
+  requireOwner(scope);
+  if (scope.getItem(STATE_KEY) !== current) throw new Error("LOCAL_STATE_CHANGED");
+  if (remote.revision < (getMeta(scope).revision ?? 0)) throw new Error("REVISION_CONFLICT");
+  const currentState = localSnapshot(scope);
   const candidate = migrateFranklinState(remote.state).state;
   const validation = validateRestoredCandidate(remote.state, candidate);
   if (!validation.valid) {
@@ -251,19 +317,19 @@ export async function restoreCloudToThisDevice() {
     error.details = { remote: remoteSummary, candidate: candidateSummary };
     throw error;
   }
-  const current = localStorage.getItem(STATE_KEY);
   if (current) {
-    localStorage.setItem(RESTORE_BACKUP_KEY, current);
-    createLocalStateBackup(localStorage, current, "pre-cloud-restore");
+    createLocalStateBackup(scope, current, "pre-cloud-restore");
+    // Existing tabs must observe a revision change even if both states share a counter.
+    candidate.stateRevision = Math.max(currentState.stateRevision, candidate.stateRevision) + 1;
   }
-  localStorage.setItem(STATE_KEY, JSON.stringify(candidate));
-  saveMeta({
-    revision: Number(remote.revision || 0),
+  scope.setItem(STATE_KEY, JSON.stringify(candidate));
+  saveMeta(scope, {
+    revision: remote.revision,
+    lastError: null,
     restoredAt: new Date().toISOString(),
     restoredReportCount: candidateSummary.reportCount,
     previousLocalReportCount: summarizeFranklinState(currentState).reportCount
   });
-  return remote;
 }
 
 function base64Url(bytes) {
@@ -278,17 +344,18 @@ async function sha256Hex(value) {
 }
 
 export async function createAuditSession(hours = AUDIT_DEFAULT_HOURS) {
-  const session = await ensureCloudSession();
-  if (!session?.user?.id) throw new Error("AUTH_REQUIRED");
-  await saveCloudState(localSnapshot());
+  const scope = accountStorage();
+  const snapshot = localSnapshot(scope);
+  await saveCloudState(snapshot);
+  requireOwner(scope);
 
   const rawToken = base64Url(crypto.getRandomValues(new Uint8Array(32)));
   const tokenHash = await sha256Hex(rawToken);
   const expiresAt = new Date(Date.now() + Math.max(1, Math.min(Number(hours) || AUDIT_DEFAULT_HOURS, 168)) * 3600_000).toISOString();
   const body = {
-    owner_user_id: session.user.id,
+    owner_user_id: scope.owner,
     token_hash: tokenHash,
-    snapshot: localSnapshot(),
+    snapshot,
     label: "Franklin audit",
     expires_at: expiresAt
   };
@@ -296,7 +363,8 @@ export async function createAuditSession(hours = AUDIT_DEFAULT_HOURS) {
     method: "POST",
     headers: { Prefer: "return=representation" },
     body: JSON.stringify(body)
-  });
+  }, scope);
+  requireOwner(scope);
   const row = Array.isArray(rows) ? rows[0] : rows;
   const auditUrl = new URL(window.location.href);
   auditUrl.search = "";
@@ -386,8 +454,34 @@ async function renderAuditRows(panel) {
   }));
 }
 
+// Never display an unclaimed pre-upgrade workspace as the result of logout.
+// Its files stay local and can only be brought into a login by explicit import.
+export function showOfflineChoice(root) {
+  if (accountId() || !localStorage.getItem(OFFLINE_GATE)) return false;
+  cloudStyles();
+  root.innerHTML = `<main class="mobile-app-shell" dir="rtl">
+    <section class="panel franklin-cloud-panel">
+      <h2>Franklin</h2>
+      <p>اختر حسابك لفتح أبحاثك. تظل ملفات الجهاز القديمة منفصلة عن الحسابات السحابية.</p>
+      <div class="franklin-cloud-actions">
+        <button type="button" data-cloud-login data-primary="true">تسجيل الدخول أو إنشاء حساب</button>
+        <button type="button" data-open-offline>فتح مساحة الجهاز المحلية دون مزامنة</button>
+      </div>
+    </section>
+  </main>`;
+  root.querySelector("[data-cloud-login]").addEventListener("click", () => buildPanel());
+  root.querySelector("[data-open-offline]").addEventListener("click", () => {
+    if (getCloudSession()) return;
+    localStorage.removeItem(OFFLINE_GATE);
+    window.location.reload();
+  });
+  return true;
+}
+
 async function buildPanel() {
+  const workspace = accountStorage();
   const session = await ensureCloudSession();
+  if (!workspace.current()) return;
   const backdrop = document.createElement("div");
   backdrop.className = "franklin-cloud-backdrop";
   backdrop.innerHTML = `<section class="franklin-cloud-panel" role="dialog" aria-modal="true" aria-label="Franklin Cloud">
@@ -403,7 +497,7 @@ async function buildPanel() {
       </div>
       <div data-audit-list></div>
     ` : `
-      <div data-cloud-status class="franklin-cloud-status">سجّل الدخول لتخزين بيانات Franklin على السحابة وإنشاء روابط فحص مؤقتة.</div>
+      <div data-cloud-status class="franklin-cloud-status">يفتح كل حساب مكتبته الخاصة. تبقى بيانات الجهاز المحلية منفصلة. لنقل أبحاثك، صدّر نسخة احتياطية من الإعدادات ثم استعدها بعد تسجيل الدخول.</div>
       <label for="franklin-cloud-email">البريد الإلكتروني</label>
       <input id="franklin-cloud-email" type="email" autocomplete="email" inputmode="email">
       <label for="franklin-cloud-password">كلمة المرور</label>
@@ -429,9 +523,7 @@ async function buildPanel() {
       try {
         setPanelStatus(panel, "جاري تسجيل الدخول…");
         await signInCloud(credentials().email, credentials().password);
-        const result = await initializeCloudFromLocal();
-        setPanelStatus(panel, result.mode === "local-migrated" ? "تم رفع بيانات هذا الجهاز إلى السحابة." : "تم الاتصال. توجد نسخة سحابية سابقة.", "ok");
-        setTimeout(() => { close(); buildPanel(); }, 400);
+        close();
       } catch (error) {
         setPanelStatus(panel, String(error?.message || error), "error");
       }
@@ -441,9 +533,7 @@ async function buildPanel() {
         setPanelStatus(panel, "جاري إنشاء الحساب…");
         const result = await signUpCloud(credentials().email, credentials().password);
         if (result.access_token) {
-          await initializeCloudFromLocal();
-          setPanelStatus(panel, "تم إنشاء الحساب ورفع بياناتك إلى السحابة.", "ok");
-          setTimeout(() => { close(); buildPanel(); }, 400);
+          close();
         } else {
           setPanelStatus(panel, "تم إنشاء الحساب. افتح رسالة التحقق في بريدك ثم سجّل الدخول.", "ok");
         }
@@ -457,7 +547,7 @@ async function buildPanel() {
   panel.querySelector("[data-cloud-sync]").addEventListener("click", async () => {
     try {
       setPanelStatus(panel, "جاري المزامنة…");
-      await saveCloudState(localSnapshot());
+      await saveCloudState();
       setPanelStatus(panel, "تمت المزامنة بنجاح.", "ok");
     } catch (error) {
       setPanelStatus(panel, error?.message === "REVISION_CONFLICT" ? "تم اكتشاف تعارض بين نسختين. لم تتم الكتابة فوق أي بيانات." : String(error?.message || error), "error");
@@ -512,19 +602,24 @@ export function mountCloudControls(store) {
   trigger.addEventListener("click", () => buildPanel());
   document.body.appendChild(trigger);
 
+  const scope = accountStorage();
+  if (!scope.owner) return;
   let timer = null;
   store.subscribe((_, view) => {
-    if (view?.presentationOnly) return;
+    if (view?.presentationOnly || !scope.current()) return;
     clearTimeout(timer);
     timer = setTimeout(async () => {
-      const session = await ensureCloudSession();
-      if (!session) return;
+      if (!scope.current()) return;
       try {
-        await saveCloudState(localSnapshot());
+        await saveCloudState();
       } catch (error) {
+        if (!scope.current()) return;
         const failure = cloudSyncFailureState(error);
-        saveMeta({ lastError: failure.code, errorAt: failure.occurredAt, syncStatus: failure.status });
-        store.set({ notice: failure.message });
+        saveMeta(scope, { lastError: failure.code, errorAt: failure.occurredAt, syncStatus: failure.status });
+        store.state.notice = store.state.language === "ar" && failure.status === "conflict"
+          ? "توجد نسخة أحدث على السحابة. احتُفظ بتعديلاتك على الجهاز. صدّر نسخة احتياطية قبل تنزيل النسخة الأحدث ودمجها."
+          : failure.message;
+        store.refreshPresentation();
         document.dispatchEvent(new CustomEvent("franklin:cloud-sync-error", { detail: failure }));
         if (error?.message === "REVISION_CONFLICT") {
           document.dispatchEvent(new CustomEvent("franklin:cloud-conflict"));
@@ -533,5 +628,9 @@ export function mountCloudControls(store) {
     }, 1800);
   });
 
-  setInterval(() => ensureCloudSession().catch(() => null), 10 * 60 * 1000);
+  const interval = setInterval(() => { if (scope.current()) void ensureCloudSession(); }, 10 * 60 * 1000);
+  window.addEventListener("franklin:workspace-closing", () => {
+    clearTimeout(timer);
+    clearInterval(interval);
+  }, { once: true });
 }

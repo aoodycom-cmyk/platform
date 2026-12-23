@@ -1,3 +1,4 @@
+import { accountStorage } from "../state/accountScope.js";
 import { lastCompletedSession, marketDate } from "./engine.js";
 import { timingDecision } from "./decision.js";
 import { cachedMarket, loadMarket, saveMarket, clearMarket, marketKey } from "./marketStore.js";
@@ -8,7 +9,8 @@ import { parseMarketFiles, importTemplate } from "./import.js";
 export function installTiming(root, store) {
   if (root.dataset.entryInstalled || globalThis.window?.__FRANKLIN_AUDIT_MODE?.readOnly) return;
   root.dataset.entryInstalled = "true";
-  const latest = ticker => store.state.externalAnalyses?.[ticker]?.[0];
+  const workspace = accountStorage();
+  const latest = ticker => workspace.current() && store.state.externalAnalyses?.[ticker]?.[0];
   const active = () => root.querySelector("[data-entry-ticker]")?.dataset.entryTicker;
   const text = (ar,en) => store.state.language === "en" ? en : ar;
   const read = key => root.querySelector('[data-entry-detail="'+key+'"]');
@@ -20,6 +22,7 @@ export function installTiming(root, store) {
     pendingPaint = true;
     requestAnimationFrame(() => {
       pendingPaint = false;
+      if (!workspace.current()) return;
       if (!["home","external-report"].includes(store.state.activePanel)) return;
       if (root.querySelector("dialog[open], [data-library-search]:focus, textarea:focus, input:not([type=file]):focus")) {
         setTimeout(paint, 1500);
@@ -73,9 +76,13 @@ export function installTiming(root, store) {
     try {
       const market = files
         ? await parseMarketFiles(files, {ticker, sectorSymbol:proxy, ar: store.state.language !== "en"})
-        : await fetchTimingMarket({ticker, sector:report.company.sector, sectorSymbol:proxy});
+        : await fetchTimingMarket({ticker, sector:report.company.sector, sectorSymbol:proxy, includeStatements:true});
       if (!valid()) return;
       if (market.asOf < cachedMarket(ticker)?.asOf) throw new Error(text("هذا الملف أقدم من السجل المحفوظ.","This data predates the current history."));
+      // Refreshing prices alone must not silently remove a known event.
+      if (market.nextEarningsDate == null && cachedMarket(ticker)?.nextEarningsDate) {
+        market.nextEarningsDate = cachedMarket(ticker).nextEarningsDate;
+      }
       const saved = await saveMarket(market);
       if (!valid()) return;
       evaluate(ticker);
@@ -140,19 +147,19 @@ export function installTiming(root, store) {
       && (!selected || t===selected || alertsEnabled(t)));
     if (selected && tickers.includes(selected)) tickers.unshift(...tickers.splice(tickers.indexOf(selected),1));
     const loaded = await Promise.all(tickers.map(loadMarket));
-    if (turn!==cycle) return;
+    if (!workspace.current() || turn!==cycle) return;
     if (loaded.some(Boolean) || force) paint();
     const close = lastCompletedSession();
     // Evaluate once after the feed responds. Do not generate a stale/ready
     // alert pair just because the previous close is still in the cache.
     let current = 0;
     async function worker() {
-      while (turn === cycle && current < tickers.length) {
+      while (workspace.current() && turn === cycle && current < tickers.length) {
         const ticker = tickers[current++];
         const key = marketKey(ticker);
         if (!key || jobs.has(key)) continue;
         const market=cachedMarket(ticker);
-        if (canFetchTimingMarket() && market?.source!=="import" && market?.asOf!==close &&
+        if (canFetchTimingMarket() && market?.source!=="import" && (market?.asOf!==close || !market?.statements?.length) &&
             Date.now()-(attempted.get(key)||0)>=900000 && (selected===ticker || alertsEnabled(ticker))) {
           await update(ticker);
         } else evaluate(ticker);
@@ -177,6 +184,7 @@ export function installTiming(root, store) {
     jobs.clear();
     attempted.clear();
     previous=null;
+    if (!workspace.current()) return;
     if (["home","external-report"].includes(store.state.activePanel)) store.refreshPresentation();
     void refresh(true);
   }

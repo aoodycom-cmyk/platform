@@ -46,12 +46,42 @@ export function average(values = []) {
   return clean.reduce((sum, value) => sum + value, 0) / clean.length;
 }
 
-export function CAGR(values = []) {
+export function calculateMarginOfSafety(fairValue, currentPrice) {
+  if (!Number.isFinite(fairValue) || fairValue <= 0 || !Number.isFinite(currentPrice) || currentPrice <= 0) return null;
+  const discount = (fairValue - currentPrice) / fairValue;
+  return Number.isFinite(discount) ? discount : null;
+}
+
+// The values-only API represents equally spaced annual observations, newest first.
+export function CAGR(values = [], elapsedYears = values?.length - 1) {
   if (!Array.isArray(values) || values.length < 2 || values.some((value) => !Number.isFinite(value) || value <= 0)) return null;
+  if (!Number.isSafeInteger(elapsedYears) || elapsedYears < values.length - 1) return null;
   const first = values[values.length - 1];
   const last = values[0];
-  const years = values.length - 1;
-  return Math.pow(last / first, 1 / years) - 1;
+  const rate = Math.pow(last / first, 1 / elapsedYears) - 1;
+  return Number.isFinite(rate) ? rate : null;
+}
+
+// A missing FY is a gap in time. A duplicated FY or stub period is ambiguous.
+function annualSpan(rows) {
+  if (rows.length < 2) return null;
+  let previousYear;
+  let previousEnd;
+  for (const row of rows) {
+    const year = toNumber(row.year);
+    if (!Number.isSafeInteger(year) || year < 1 || year >= previousYear) return null;
+    if ([row.period, row.fiscalPeriod].some(period => period && !/^(annual|yearly|fy(\d{4})?(-5[23]w)?)$/i.test(period))) return null;
+    const date = readFieldValue(row.date ?? row.periodEnd);
+    if (date && !/^\d{4}$/.test(date)) {
+      const end = Date.parse(date);
+      if (!Number.isFinite(end)) return null;
+      // Permit normal week-based reporting drift, but not a switch of year end.
+      if (previousEnd && Math.abs((previousEnd.date - end) / 86400000 - 365.25 * (previousEnd.year - year)) > 8) return null;
+      previousEnd = { year, date: end };
+    }
+    previousYear = year;
+  }
+  return toNumber(rows[0].year) - previousYear;
 }
 
 export function weightedAverage(items = []) {
@@ -97,9 +127,11 @@ export function buildMetricSnapshot(company) {
   const grossMargin = safeDiv(current.grossProfit, current.revenue);
   const operatingMargin = safeDiv(current.operatingIncome, current.revenue);
   const fcfMargin = safeDiv(current.freeCashFlow, current.revenue);
-  const revenueGrowth = growthRate(current.revenue, prior.revenue);
-  const epsGrowth = growthRate(current.eps, prior.eps, true);
-  const fcfGrowth = growthRate(current.freeCashFlow, prior.freeCashFlow, true);
+  const elapsedYears = annualSpan(financials);
+  const yearOverYear = elapsedYears !== null && current.year - prior.year === 1;
+  const revenueGrowth = yearOverYear ? growthRate(current.revenue, prior.revenue) : null;
+  const epsGrowth = yearOverYear ? growthRate(current.eps, prior.eps) : null;
+  const fcfGrowth = yearOverYear ? growthRate(current.freeCashFlow, prior.freeCashFlow) : null;
   const investedCapital = investedCapitalValue(current);
   const nopat = Number.isFinite(current.operatingIncome) ? current.operatingIncome * 0.82 : null;
   const roic = safeDiv(nopat, investedCapital);
@@ -118,9 +150,9 @@ export function buildMetricSnapshot(company) {
     revenueGrowth,
     epsGrowth,
     fcfGrowth,
-    revenueCagr: CAGR(revenueSeries),
-    epsCagr: CAGR(epsSeries),
-    fcfCagr: CAGR(fcfSeries),
+    revenueCagr: CAGR(revenueSeries, elapsedYears),
+    epsCagr: CAGR(epsSeries, elapsedYears),
+    fcfCagr: CAGR(fcfSeries, elapsedYears),
     roic,
     netDebt,
     netDebtToEbitda,
@@ -151,9 +183,10 @@ function normalizeFinancialRow(row = {}) {
   };
 }
 
-function growthRate(current, prior, useAbsolutePrior = false) {
-  const denominator = useAbsolutePrior && Number.isFinite(prior) ? Math.abs(prior) : prior;
-  return safeDiv(current - prior, denominator);
+function growthRate(current, prior) {
+  if (!Number.isFinite(current) || !Number.isFinite(prior) || prior === 0) return null;
+  const rate = (current - prior) / Math.abs(prior);
+  return Number.isFinite(rate) ? rate : null;
 }
 
 function investedCapitalValue(current) {

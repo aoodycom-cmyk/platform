@@ -1,4 +1,5 @@
-import { lastCompletedSession } from "./engine.js";
+import { lastCompletedSession, validEarningsDate } from "./engine.js";
+import { FRANKLIN_V3_SECURITY_UNITS } from "../externalAnalysis/v3Contract.js";
 import { SECTOR_SYMBOLS } from "./provider.js";
 
 const MAX_BYTES = 3 * 1024 * 1024;
@@ -11,6 +12,8 @@ const MESSAGES = {
   json: ["بنية بيانات الأسعار غير صالحة. يلزم رمز السهم والعملة وسجل الجلسات.", "Invalid JSON market data. Provide ticker, currency and daily bars."],
   ticker: ["تحقق من رمز السهم وصندوق القطاع ومرجع السوق SPY. سمّ كل ملف برمزه أو أضف عمود Symbol.", "Check stock, sector and SPY symbols. Name each CSV by symbol or add a Symbol column."],
   currency: ["يلزم استخدام الدولار الأمريكي وأسعار معدلة لتجزئة الأسهم.", "Use USD prices adjusted for stock splits."],
+  unit: ["تحقّق من وحدة التداول في ملف الأسعار.", "Check the security unit in the price file."],
+  earnings: ["يلزم تاريخ نتائج صالح بصيغة YYYY-MM-DD.", "Use an earnings date in YYYY-MM-DD format."],
   date: ["يلزم تاريخ جلسة أمريكية مكتملة بصيغة YYYY-MM-DD.", "Use a completed US session date in YYYY-MM-DD format."],
   duplicate: ["يتكرر تاريخ جلسة للرمز نفسه. أزل التكرار ثم أعد الاستيراد.", "Duplicate session for the same symbol. Remove duplicate rows."],
   bar: ["تحقق من أسعار الافتتاح والأعلى والأدنى والإغلاق وحجم التداول الموجب.", "Check open, high, low, close and positive volume."],
@@ -96,7 +99,7 @@ export async function parseMarketFiles(files, { ticker, sectorSymbol, ar = true,
     map.set(date, { date, open, high, low, close, volume });
   }
 
-  let statedDate;
+  let statedDate, nextEarningsDate, securityUnit;
   for (const file of selected) {
     let text;
     try { text = (await file.text()).replace(/^\uFEFF/, "").trim(); } catch { fail("read"); }
@@ -119,6 +122,14 @@ export async function parseMarketFiles(files, { ticker, sectorSymbol, ar = true,
       sector = proxy;
     }
     statedDate = input.asOf;
+    if (input.nextEarningsDate != null) {
+      if (!validEarningsDate(input.nextEarningsDate)) fail("earnings");
+      nextEarningsDate = input.nextEarningsDate;
+    }
+    if (input.securityUnit != null) {
+      if (!FRANKLIN_V3_SECURITY_UNITS.includes(input.securityUnit)) fail("unit");
+      securityUnit = input.securityUnit;
+    }
     for (const [symbol, bars] of [[stock, input.bars], [sector, input.sectorBars], ["SPY", input.benchmarkBars]]) {
       for (const [i, bar] of (bars || []).entries()) add(symbol, bar, i + 1);
     }
@@ -129,5 +140,6 @@ export async function parseMarketFiles(files, { ticker, sectorSymbol, ar = true,
   const asOf = bars.at(-1).date;
   if (statedDate !== undefined && statedDate !== asOf) fail("date");
   return { ticker: stock, currency: "USD", bars, sectorBars: ordered(sector),
+    ...(nextEarningsDate && { nextEarningsDate }), ...(securityUnit && { securityUnit }),
     benchmarkBars: stock === "SPY" ? [] : ordered("SPY"), sectorSymbol: sector, source: "import", asOf };
 }

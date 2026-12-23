@@ -1,3 +1,4 @@
+import { compareQuarterlyRevenue } from "../financialSafety/sourceEvidence.js";
 import { classifyDecisionReadiness } from "../financialSafety/decisionReadinessUi.js";
 import { analyzeEntry } from "./engine.js";
 import { analysisPrice } from "./price.js";
@@ -21,11 +22,21 @@ export function timingDecision(report, { latest = true, market = cachedMarket(re
   const entry = analyzeEntry({ report, readiness, market: latest ? market : null, now });
   if (!latest) return { ...entry, price: analysisPrice(report), asOf: report.metadata?.franklinV3Report?.marketPrice?.asOf || report.analysisDate,
     priceSource: "report", upsidePct: report.fairValueSummary?.upsideDownsidePercent, status: "archive", verdict: "REVIEW" };
+  const revenueCheck = compareQuarterlyRevenue(report.metadata?.franklinV3Report, market);
+  if (!["MATCH", "NOT_PERFORMED"].includes(revenueCheck) && !["blocked", "review"].includes(entry.status)) {
+    const reason = {
+      CONFLICT: ["تعارضت بيانات الربع أو إيراداته مع المزوّد. راجع الإفصاح ووحدة القياس.", "Quarter or revenue conflict. Check the filing and units."],
+      LATER_FILING: ["يوجد إفصاح أحدث من التحليل. راجع الأرقام قبل الاعتماد عليه.", "The filing postdates this analysis. Review the figures."],
+      UNAVAILABLE: ["تعذرت مطابقة إيراد الربع. حدّث البيانات أو راجع الإفصاح.", "Quarterly revenue could not be checked. Refresh or review the filing."]
+    }[revenueCheck];
+    return { ...entry, verdict: "REVIEW", status: "review", reason: reason[0], reasonEn: reason[1],
+      revenueCheck, entryLow: null, entryHigh: null, invalidation: null, triggerDate: null, sessionsLeft: null };
+  }
   // Require a current confirmed setup for every buy or add in the hero, list and filters.
   const verdict = ["blocked", "review"].includes(entry.status) ? "REVIEW"
     : ["HOLD", "WATCH", "SELL", "REDUCE"].includes(entry.action) ? entry.action
     : entry.status === "ready" && ["BUY","ADD"].includes(entry.action) ? entry.action : "WATCH";
-  return { ...entry, verdict };
+  return { ...entry, verdict, revenueCheck };
 }
 export function entryCard(report, options) {
   const card = externalAnalysisToHomeCard(report);

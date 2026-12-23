@@ -1,5 +1,6 @@
-import { average, buildMetricSnapshot, clamp, hasNumber, percent, safeDiv, toNumber, weightedAverage } from "../domain/financialMetrics.js";
+import { average, buildMetricSnapshot, calculateMarginOfSafety, clamp, hasNumber, percent, safeDiv, toNumber, weightedAverage } from "../domain/financialMetrics.js";
 import { engineReport } from "./engineUtils.js";
+import { insolvencySignalFields, unsupportedValuationClass } from "../analystBrain/methodology.js";
 
 export const VALUATION_ASSUMPTIONS = {
   dcfYears: 5,
@@ -28,8 +29,15 @@ export function runValuation(company, manualInputs = {}) {
   const morningstarField = company.dataPlatform?.manualFields?.morningstarFairValue ?? manualInputs.morningstarFairValue;
   const morningstar = positiveInput(morningstarField);
   const consensus = positiveInput(company.consensus?.target);
+  const unsupported = unsupportedValuationClass(company.sector, company.industry, company.businessModel);
+  const reviewFields = insolvencySignalFields({
+    userNotes: company.userNotes, managementNotes: company.managementNotes, regulatoryRisks: company.regulatoryRisks,
+    investorNotes: company.investorNotes, notes: company.notes, manualNotes: manualInputs.userNotes, manualInvestorNotes: manualInputs.investorNotes
+  });
+  const blocked = reviewFields.length ? "Review potential insolvency before valuing this company."
+    : unsupported ? unsupported + " requires a dedicated valuation model." : null;
 
-  const methods = [
+  const methods = blocked ? [] : [
     buildDcfMethod(m, shares, netCash, normalizedGrowth),
     buildPeMethod(m, normalizedGrowth),
     buildPegMethod(m, normalizedGrowth),
@@ -47,10 +55,9 @@ export function runValuation(company, manualInputs = {}) {
     value: item.fairValue,
     weight: item.weight * item.confidence
   })));
-  const marginOfSafety = hasNumber(price) && price > 0 && hasNumber(compositeFairValue)
-    ? (compositeFairValue - price) / price
-    : null;
-  const reverseDcf = buildReverseDcf({ price, fcf: m.current.freeCashFlow, netCash, shares });
+  const marginOfSafety = calculateMarginOfSafety(compositeFairValue, price);
+  const reverseDcf = blocked ? { impliedGrowth: null, explanation: blocked }
+    : buildReverseDcf({ price, fcf: m.current.freeCashFlow, netCash, shares });
   const confidence = methods.length
     ? Math.round(clamp(methods.reduce((sum, item) => sum + item.confidence, 0) / methods.length * 100, 15, 88))
     : 0;
@@ -59,7 +66,7 @@ export function runValuation(company, manualInputs = {}) {
     ...engineReport({
       name: "Valuation Engine",
       inputs: ["current price", "FCF", "revenue", "EPS", "EBITDA", "shares", "cash", "debt", "Morningstar fair value", "analyst consensus"],
-      formula: "composite fair value = weighted average(method fair value, method weight * method confidence)",
+      formula: "composite fair value = weighted average(method fair value, method weight * method confidence), margin of safety = (fair value - price) / fair value",
       weighting: {
         DCF: "26%",
         PE: "13%",
@@ -71,16 +78,17 @@ export function runValuation(company, manualInputs = {}) {
       },
       output: { compositeFairValue, marginOfSafety, methodCount: methods.length },
       confidence,
-      explanation: "The engine only runs valuation methods whose required inputs are present. Missing inputs remove the method instead of using placeholder values.",
+      explanation: blocked || "The engine only runs valuation methods whose required inputs are present. Missing inputs remove the method instead of using placeholder values.",
       factors: methods.map((item) => ({
         label: item.name,
         impact: Math.round(item.weight * item.confidence * 100),
         explanation: item.explanation,
         status: "observed"
       })),
-      missing: missingValuationInputs({ m, price, shares, netCash, normalizedGrowth, morningstar, consensus })
+      missing: blocked ? [blocked] : missingValuationInputs({ m, price, shares, netCash, normalizedGrowth, morningstar, consensus })
     }),
     methods,
+    blocked,
     compositeFairValue,
     marginOfSafety,
     reverseDcf,

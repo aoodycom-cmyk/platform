@@ -1,3 +1,5 @@
+import { insolvencySignalFields } from "../analystBrain/methodology.js";
+import { validateSourceEvidence } from "./sourceEvidence.js";
 import { auditAnalysisIntegrity } from "../aiIntegrity/auditor.js";
 
 export const FINANCIAL_VERIFICATION_STATUSES = Object.freeze({
@@ -103,6 +105,18 @@ export function verifyFinancialAnalysis(input = {}, options = {}) {
     else warn(finding.code, "decision", finding.evidence || "Integrity audit finding.");
   }
 
+  validateSourceEvidence(input, add);
+  const signals = insolvencySignalFields({
+    "thesis.updatedSummary": flattenText(input.thesis?.updatedSummary),
+    "thesis.changeReason": flattenText(input.thesis?.changeReason),
+    "latestQuarter.summary": flattenText(input.latestQuarter?.summary),
+    "decision.rationale": flattenText(input.decision?.rationale),
+    "risks": flattenText(input.risks)
+  });
+  if (signals.length) {
+    add("NEEDS_REVIEW", "INSOLVENCY_EVENT_REVIEW", signals[0],
+      "Possible insolvency event. Check current filings and resolve the warning before acting.", null, { fields: signals });
+  }
   const sourceVerification = sourceVerificationSummary(input, weightedResults);
   const derivedConfidenceScore = ({ VERIFIED: 90, NEEDS_REVIEW: 60, INSUFFICIENT_DATA: 30, BLOCKED: 0 })[status];
   const derivedDataQualityScore = Math.round(sourceVerification.linkage.coveragePct);

@@ -401,10 +401,14 @@ function revisionRow(item, source, asOf) {
     (!asOf || updatedSnapshotDate <= asOf));
   const paired = dated && previousEstimate !== null && currentEstimate !== null && !!period && !!accountingBasis && !!unit;
   const comparable = paired && !!sourceId && kind !== "unknown";
-  // A negative base inverts conventional percentage signs. Use the estimates
-  // themselves to establish direction, suppressing an undefined or inverted %.
-  const changePercent = comparable && previousEstimate > 0 ? number(item.changePct) : null;
-  const trend = !comparable || number(item.changePct) === null ? null
+  // Direction is defined for a comparable pair even when the percentage is
+  // absent or undefined at zero. A smaller loss is an improvement.
+  const computed = comparable && previousEstimate !== 0
+    ? number((currentEstimate - previousEstimate) / Math.abs(previousEstimate) * 100) : null;
+  const supplied = number(item.changePct);
+  const changePercent = supplied === null ? computed
+    : computed !== null && Math.abs(computed - supplied) <= 0.05 ? supplied : null;
+  const trend = !comparable ? null
     : currentEstimate > previousEstimate ? "up" : currentEstimate < previousEstimate ? "down" : "flat";
   return { kind, metric: metricKey(label), label, period, unit, accountingBasis, sourceId, previousSnapshotDate,
     updatedSnapshotDate, previousEstimate, currentEstimate, changePercent, trend, comparable };
@@ -428,7 +432,7 @@ export function estimateRevisionsFromForecast(forecast, sources, analysisDate) {
     const existing = latest.get(key);
     if (!existing) latest.set(key, row);
     else if (row.updatedSnapshotDate === existing.updatedSnapshotDate && row.previousSnapshotDate === existing.previousSnapshotDate &&
-      (row.currentEstimate !== existing.currentEstimate || row.previousEstimate !== existing.previousEstimate || row.changePercent !== existing.changePercent)) {
+      (row.currentEstimate !== existing.currentEstimate || row.previousEstimate !== existing.previousEstimate)) {
       // A conflict is not resolved by input order or by choosing the most bullish value.
       Object.assign(existing, { comparable: false, conflict: true, trend: null, changePercent: null, currentEstimate: null, previousEstimate: null });
     }

@@ -1,15 +1,5 @@
 import { bindCompanyLogoFallbacks, companyLogoMarkup } from "./foundation.js";
 
-const STORAGE_KEY = "equityResearchV4State";
-
-function safeState() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") || {};
-  } catch {
-    return {};
-  }
-}
-
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")

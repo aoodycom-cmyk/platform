@@ -1,6 +1,6 @@
 import { calculateRangeFairValue, calculateUpside, highestValue } from "../domain/evaluatedCompanies.js";
-import { clamp, safeDiv, toNumber, weightedAverage } from "../domain/financialMetrics.js";
-import { ANALYST_BRAIN_VERSION } from "./methodology.js";
+import { calculateMarginOfSafety, clamp, safeDiv, toNumber, weightedAverage } from "../domain/financialMetrics.js";
+import { ANALYST_BRAIN_VERSION, insolvencySignalFields, unsupportedValuationClass } from "./methodology.js";
 
 export const CANONICAL_METHODOLOGY_VERSION = "investment-analyst-brain-v1.1-canonical";
 
@@ -61,7 +61,23 @@ const MODEL_BASE_WEIGHTS = {
   "Analyst Consensus": 0.06
 };
 
+const BUY_DISCOUNT = 0.22;
 const NO_SUPPORTED_MODEL_CLASSES = new Set(["Financial Institution", "REIT", "Holding Company"]);
+
+// This is a review trigger, not a finding that a filing has actually occurred.
+// Keep the source fields so a reviewer can verify the event before regenerating.
+export function insolvencySignals(workspace, investorNotes = workspace?.investorNotes) {
+  const fields = { analystBrainPaste: workspace?.analystBrainPaste, investorNotes };
+  for (const [key, input] of Object.entries(workspace?.inputs || {})) {
+    if (!input?.rejected && !input?.notAvailable && typeof input?.value === "string") fields[key] = input.value;
+  }
+  return insolvencySignalFields(fields);
+}
+
+function insolvencyMessage(language) {
+  return text(language, "عُلّق التقييم والقرار لوجود إشارة إلى إفلاس أو إعسار. راجع آخر إفصاح ووثّق حالة الشركة قبل إعادة التحليل.",
+    "Valuation and decision suspended pending review of a possible insolvency event. Check the latest filing and document the outcome before rerunning.");
+}
 
 export function runAnalystBrainEngine(workspace, options = {}) {
   const language = options.language || "ar";
@@ -69,11 +85,22 @@ export function runAnalystBrainEngine(workspace, options = {}) {
   const evidence = normalizeEvidence(workspace);
   const valuationDate = new Date().toISOString().slice(0, 10);
   const classification = classifyCompany(evidence, language);
+  const signals = insolvencySignals(workspace);
   const businessQuality = scoreBusinessQuality(evidence, classification, language);
   const forecastPolicy = buildForecastPolicy(evidence, classification, language, overrides);
   const scenarios = buildScenarios(evidence, classification, forecastPolicy, language);
-  const modelSelection = selectAndValueModels(evidence, classification, forecastPolicy, scenarios, language);
+  const modelSelection = selectAndValueModels(evidence, classification, forecastPolicy, scenarios, language, signals.length > 0);
+  if (!modelSelection.selectedModels.length) {
+    for (const scenario of Object.values(scenarios)) {
+      scenario.fairValue = null;
+      scenario.requiredConditions = text(language, "يلزم نموذج صالح قبل عرض القيمة.", "A valid model is required before publishing a value.");
+    }
+  }
   const dataQuality = buildDataQuality(evidence, classification, forecastPolicy, scenarios, modelSelection);
+  if (signals.length) {
+    dataQuality.insolvencyReview = { status: "REVIEW_REQUIRED", fields: signals };
+    dataQuality.importantLimitations.unshift(insolvencyMessage(language));
+  }
   const recommendation = buildRecommendation({ evidence, classification, businessQuality, forecastPolicy, scenarios, modelSelection, dataQuality, language });
   const monitoringChecklist = buildMonitoringChecklist(evidence, classification, forecastPolicy, language);
   const report = buildReport({
@@ -143,15 +170,13 @@ function classifyCompany(evidence, language) {
   const evidenceItems = [];
   let classification = "Mature Cash Generator";
 
-  if (/reit|real estate investment trust/.test(`${sector} ${industry}`)) {
-    classification = "REIT";
-    evidenceItems.push("Industry indicates REIT economics.");
-  } else if (/holding|conglomerate/.test(`${industry} ${notes}`)) {
-    classification = "Holding Company";
-    evidenceItems.push("Business description indicates holding-company or conglomerate structure.");
-  } else if (/bank|insurance|financial|asset management|broker/.test(`${sector} ${industry}`)) {
-    classification = "Financial Institution";
-    evidenceItems.push("Sector/industry indicates a financial institution.");
+  const unsupported = unsupportedValuationClass(sector, industry, notes);
+  if (unsupported) {
+    classification = unsupported;
+    evidenceItems.push(unsupported + " requires a dedicated valuation model.");
+  } else if (revenue === 0 && !profitable) {
+    classification = "Early Stage / Pre-Profit";
+    evidenceItems.push("No operating revenue or positive earnings were reported.");
   } else if (/commodity|oil|gas|mining|metals|energy/.test(`${sector} ${industry}`)) {
     classification = "Commodity";
     evidenceItems.push("Sector/industry indicates commodity exposure.");
@@ -164,7 +189,7 @@ function classifyCompany(evidence, language) {
   } else if (/cyclical|airline|auto|semiconductor|construction|housing/.test(`${industry} ${notes}`)) {
     classification = "Cyclical";
     evidenceItems.push("Industry or supplied evidence points to cyclicality.");
-  } else if ((Number.isFinite(revenueGrowth) && revenueGrowth >= 0.08 || /software|cloud|platform|ai|subscription/.test(`${industry} ${notes}`)) && profitable) {
+  } else if ((Number.isFinite(revenueGrowth) && revenueGrowth >= 0.08 || /\b(?:software|cloud|platforms?|ai|subscription|artificial intelligence)\b/.test(`${industry} ${notes}`)) && profitable) {
     classification = "High Growth — Profitable";
     evidenceItems.push("Growth evidence plus profitability supports profitable growth classification.");
   } else if (fcfPositive || Number.isFinite(fcfMargin)) {
@@ -465,7 +490,7 @@ function buildScenarios(evidence, classification, forecastPolicy, language) {
   return built;
 }
 
-function selectAndValueModels(evidence, classification, forecastPolicy, scenarios, language) {
+function selectAndValueModels(evidence, classification, forecastPolicy, scenarios, language, suspended) {
   const v = evidence.values;
   const excludedModels = [];
   const unsupportedModels = [];
@@ -487,7 +512,14 @@ function selectAndValueModels(evidence, classification, forecastPolicy, scenario
     if (build) addModel(candidates, excludedModels, build());
   }
 
-  const selectedModels = applyModelWeights(candidates);
+  // External targets can supplement a supported valuation, never replace one.
+  const hasInternal = candidates.some(model => model.role !== "external_reference");
+  const selectedModels = suspended || !hasInternal ? [] : applyModelWeights(candidates);
+  if (!selectedModels.length) {
+    for (const { method } of candidates) {
+      excludedModels.push({ method, why: suspended ? insolvencyMessage(language) : "No valid internal valuation model." });
+    }
+  }
   const fairValue = weightedAverage(selectedModels.map((model) => ({
     value: model.fairValue,
     weight: model.weight * model.confidence
@@ -616,8 +648,10 @@ function buildRecommendation({ evidence, businessQuality, forecastPolicy, scenar
   const currentPrice = v.currentPrice;
   const rangeFairValue = scenarioExpectedValue(scenarios);
   const modelFairValue = modelSelection.fairValue;
-  const fairValue = positive(modelFairValue) && positive(rangeFairValue) ? (modelFairValue * 0.65 + rangeFairValue * 0.35) : modelFairValue || rangeFairValue;
+  const fairValue = !positive(modelFairValue) ? null
+    : positive(rangeFairValue) ? (modelFairValue * 0.65 + rangeFairValue * 0.35) : modelFairValue;
   const upside = calculateUpside(fairValue, currentPrice);
+  const marginOfSafety = calculateMarginOfSafety(fairValue, currentPrice);
   const conservativeUpside = calculateUpside(scenarios.Conservative?.fairValue, currentPrice);
   const optimisticUpside = calculateUpside(scenarios.Optimistic?.fairValue, currentPrice);
   const netCash = (v.cash || 0) - (v.totalDebt || 0);
@@ -626,6 +660,7 @@ function buildRecommendation({ evidence, businessQuality, forecastPolicy, scenar
   const confidence = Math.round(clamp(dataQuality.completeness * 0.3 + businessQuality.confidence * 0.18 + forecastPolicy.confidence * 0.22 + (100 - riskScore) * 0.15 + (modelSelection.selectedModels.length * 5), 15, 94));
   const gates = {
     hasPrice: positive(currentPrice),
+    noPendingInsolvencyReview: !dataQuality.insolvencyReview,
     hasValuation: positive(fairValue),
     hasInternalValuation: modelSelection.selectedModels.some((model) => model.role !== "external_reference"),
     modelPolicySupported: modelSelection.modelPolicyStatus === "SUPPORTED_MODELS_SELECTED",
@@ -638,10 +673,11 @@ function buildRecommendation({ evidence, businessQuality, forecastPolicy, scenar
     balanceSheetAcceptable: netCash >= 0 || safeDiv(v.totalDebt, v.ebitda) <= 3,
     dilutionAcceptable: dilution <= 0.03,
     scenarioAsymmetryPositive: Number.isFinite(optimisticUpside) && Number.isFinite(conservativeUpside) ? Math.abs(optimisticUpside) >= Math.abs(conservativeUpside) * 0.8 : true,
-    marginOfSafety: Number.isFinite(upside) && upside >= 0.22,
+    marginOfSafety: Number.isFinite(marginOfSafety) && marginOfSafety >= BUY_DISCOUNT,
     confidenceAcceptable: confidence >= 55
   };
   const mandatoryBuyGates = [
+    "noPendingInsolvencyReview",
     "hasPrice",
     "hasValuation",
     "hasInternalValuation",
@@ -660,7 +696,7 @@ function buildRecommendation({ evidence, businessQuality, forecastPolicy, scenar
   ];
   let decision = "HOLD";
   let status = "ACTIONABLE";
-  if (!gates.hasPrice || !gates.hasValuation || !gates.hasInternalValuation || modelSelection.selectedModels.length === 0 || dataQuality.completeness < 45 || modelSelection.modelPolicyStatus === "NO_SUPPORTED_MODEL") {
+  if (!gates.noPendingInsolvencyReview || !gates.hasPrice || !gates.hasValuation || !gates.hasInternalValuation || modelSelection.selectedModels.length === 0 || dataQuality.completeness < 45 || modelSelection.modelPolicyStatus === "NO_SUPPORTED_MODEL") {
     decision = "INSUFFICIENT_DATA";
     status = "INSUFFICIENT_DATA";
   } else if (upside <= -0.15 || businessQuality.score < 40 || riskScore > 78) {
@@ -673,16 +709,17 @@ function buildRecommendation({ evidence, businessQuality, forecastPolicy, scenar
   return {
     recommendation: decision,
     status,
-    confidence,
-    investmentScore,
+    confidence: status === "ACTIONABLE" ? confidence : 0,
+    investmentScore: status === "ACTIONABLE" ? investmentScore : null,
     fairValue,
+    marginOfSafety,
     upside,
     conservativeUpside,
     optimisticUpside,
     riskScore,
     policyGates: gates,
     mandatoryBuyGates,
-    why: recommendationWhy(decision, upside, businessQuality, forecastPolicy, dataQuality, riskScore, language),
+    why: recommendationWhy(decision, marginOfSafety, businessQuality, forecastPolicy, dataQuality, riskScore, language),
     whyNot: recommendationWhyNot(decision, gates, language)
   };
 }
@@ -720,7 +757,7 @@ function buildReport({ workspace, evidence, classification, businessQuality, for
   const rangeFairValue = scenarioExpectedValue(scenarios);
   const fairValue = recommendation.fairValue;
   const expectedUpside = recommendation.upside;
-  const maximumUpside = calculateUpside(highestValue([scenarios.Conservative?.fairValue, scenarios.Base?.fairValue, scenarios.Optimistic?.fairValue, v.morningstarFairValue, v.analystTargetAverage]), v.currentPrice);
+  const maximumUpside = positive(fairValue) ? calculateUpside(highestValue([scenarios.Conservative?.fairValue, scenarios.Base?.fairValue, scenarios.Optimistic?.fairValue, v.morningstarFairValue, v.analystTargetAverage]), v.currentPrice) : null;
   const valuationResults = modelSelection.selectedModels.map((model) => ({
     method: model.method,
     role: model.role,
@@ -772,6 +809,7 @@ function buildReport({ workspace, evidence, classification, businessQuality, for
       investmentScore: recommendation.investmentScore,
       currentPrice: v.currentPrice ?? null,
       fairValue,
+      marginOfSafety: recommendation.marginOfSafety,
       upsideDownside: expectedUpside,
       why: recommendation.why
     },
@@ -854,8 +892,38 @@ function buildReport({ workspace, evidence, classification, businessQuality, for
   return report;
 }
 
-export function validateCanonicalReport(report) {
+// Apply the same constraints when reloading a previously generated report.
+export function valuationPublicationErrors(report) {
+  const models = report.modelSelection?.selectedModels;
+  const supported = Array.isArray(models) && report.modelSelection?.modelPolicyStatus === "SUPPORTED_MODELS_SELECTED"
+    && !NO_SUPPORTED_MODEL_CLASSES.has(report.classification?.classification)
+    && !unsupportedValuationClass(report.company?.sector, report.company?.industry)
+    && models.some(model => model?.role === "valuation_model" && positive(model.fairValue) && positive(model.weight));
+  const decisions = [report.executiveDecision?.recommendation, report.executiveConclusion?.recommendation,
+    report.finalDecision?.decision, report.finalInvestmentDecision?.decision, report.dashboardExport?.recommendation];
   const errors = [];
+  if (!supported || report.dataQuality?.insolvencyReview || report.finalDecision?.policyGates?.noPendingInsolvencyReview === false) {
+    const values = [
+      report.executiveDecision?.fairValue, report.executiveDecision?.upsideDownside, report.executiveDecision?.marginOfSafety,
+      report.executiveConclusion?.rangeFairValue, report.executiveConclusion?.expectedUpside, report.executiveConclusion?.maximumUpside,
+      report.executiveConclusion?.baseFairValue, report.executiveConclusion?.bearFairValue, report.executiveConclusion?.bullFairValue,
+      report.dashboardExport?.fairValue, report.dashboardExport?.rangeFairValue, report.dashboardExport?.upsideDownside,
+      report.modelSelection?.fairValue, report.modelSelection?.weightedFairValue,
+      ...[...Object.values(report.scenarios || {}), report.baseScenario, report.bearScenario, report.bullScenario].map(item => item?.fairValue)
+    ];
+    if (values.some(value => value != null) || decisions.some(value => value && value !== "INSUFFICIENT_DATA") || report.dashboardExport?.exported) {
+      errors.push("A suspended or unsupported valuation cannot publish a fair value, investment decision or dashboard export.");
+    }
+  }
+  if (decisions.includes("BUY")) {
+    const discount = calculateMarginOfSafety(report.executiveDecision?.fairValue, report.company?.currentPrice);
+    if (discount === null || discount < BUY_DISCOUNT) errors.push("BUY requires a discount of at least 22% of fair value.");
+  }
+  return errors;
+}
+
+export function validateCanonicalReport(report) {
+  const errors = valuationPublicationErrors(report);
   if (report.methodologyVersion !== CANONICAL_METHODOLOGY_VERSION) errors.push("Invalid canonical methodology version.");
   const scenarioTotal = ["Conservative", "Base", "Optimistic"].reduce((sum, key) => sum + (toNumber(report.scenarios?.[key]?.probability) || 0), 0);
   if (Math.abs(scenarioTotal - 1) > 0.0001) errors.push("Conservative + Base + Optimistic probabilities must total 100%.");
@@ -1486,12 +1554,13 @@ function assumptionWhy(item, language) {
   return text(language, `${item.label} مصدره ${item.source} بثقة ${Math.round(item.confidence * 100)}%.`, `${item.label} comes from ${item.source} with ${Math.round(item.confidence * 100)}% confidence.`);
 }
 
-function recommendationWhy(decision, upside, businessQuality, forecastPolicy, dataQuality, riskScore, language) {
-  const upsideText = Number.isFinite(upside) ? formatPercent(upside) : "غير متوفر";
+function recommendationWhy(decision, marginOfSafety, businessQuality, forecastPolicy, dataQuality, riskScore, language) {
+  if (dataQuality.insolvencyReview) return insolvencyMessage(language);
+  const marginText = Number.isFinite(marginOfSafety) ? formatPercent(marginOfSafety) : "غير متوفر";
   if (decision === "INSUFFICIENT_DATA") return text(language, "البيانات أو النماذج الصالحة لا تكفي لإصدار توصية قابلة للتنفيذ.", "Data or valid models are insufficient for an actionable recommendation.");
   return text(language,
-    `${decision} لأن هامش الأمان ${upsideText}، Business Quality ${businessQuality.score}/100، Forecast Confidence ${forecastPolicy.confidence}%، Data Quality ${dataQuality.completeness}/100، وRisk Score ${Math.round(riskScore)}/100.`,
-    `${decision} because margin of safety is ${upsideText}, Business Quality is ${businessQuality.score}/100, Forecast Confidence is ${forecastPolicy.confidence}%, Data Quality is ${dataQuality.completeness}/100, and Risk Score is ${Math.round(riskScore)}/100.`);
+    `${decision} لأن هامش الأمان ${marginText}، Business Quality ${businessQuality.score}/100، Forecast Confidence ${forecastPolicy.confidence}%، Data Quality ${dataQuality.completeness}/100، وRisk Score ${Math.round(riskScore)}/100.`,
+    `${decision} because margin of safety is ${marginText}, Business Quality is ${businessQuality.score}/100, Forecast Confidence is ${forecastPolicy.confidence}%, Data Quality is ${dataQuality.completeness}/100, and Risk Score is ${Math.round(riskScore)}/100.`);
 }
 
 function recommendationWhyNot(decision, gates, language) {

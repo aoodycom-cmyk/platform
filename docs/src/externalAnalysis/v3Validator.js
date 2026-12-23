@@ -495,8 +495,10 @@ function validateForecast(input, errors) {
     const previous = numberOrNull(item?.previousEstimate);
     const updated = numberOrNull(item?.updatedEstimate);
     const suppliedChange = numberOrNull(item?.changePct);
-    if (Number.isFinite(previous) && previous !== 0 && Number.isFinite(updated) && Number.isFinite(suppliedChange)) {
-      const expectedChange = ((updated / previous) - 1) * 100;
+    if (item?.changePct != null && (!Number.isFinite(suppliedChange) || !Number.isFinite(previous) || previous === 0 || !Number.isFinite(updated))) {
+      errors.push(fieldError(`forecast.estimateRevisions.${index}.changePct`, "Provide two numeric estimates and a non-zero prior estimate, or leave changePct null."));
+    } else if (Number.isFinite(suppliedChange)) {
+      const expectedChange = signedChangePct(updated, previous);
       if (!within(expectedChange, suppliedChange, ASSESSMENT_TOLERANCE)) errors.push(fieldError(`forecast.estimateRevisions.${index}.changePct`, "Estimate revision changePct is arithmetically inconsistent."));
     }
   }
@@ -1637,7 +1639,7 @@ function validateQuarterMetric(path, value, numericFields, errors, options = {})
     if (!Number.isFinite(actual) || !Number.isFinite(prior) || prior === 0) {
       errors.push(fieldError(`${path}.yoyPct`, "yoyPct requires numeric actualValue and non-zero priorYearValue."));
     } else {
-      const expectedYoy = ((actual / prior) - 1) * 100;
+      const expectedYoy = signedChangePct(actual, prior);
       if (!within(expectedYoy, value.yoyPct, REPORTED_PERCENTAGE_TOLERANCE)) {
         errors.push(fieldError(`${path}.yoyPct`, `${path}.yoyPct is arithmetically inconsistent with actualValue and priorYearValue.`));
       }
@@ -1660,6 +1662,12 @@ function assertAuditValue(path, supplied, calculated, errors) {
   if (Number.isFinite(calculated) && !within(value, calculated, WEIGHT_TOLERANCE)) {
     errors.push(fieldError(path, `${path} must match the canonical array total.`));
   }
+}
+
+// With a negative baseline, a narrower loss is an improvement. Callers must
+// reject an absent or zero baseline before comparing any reported percentage.
+function signedChangePct(next, previous) {
+  return (next - previous) / Math.abs(previous) * 100;
 }
 
 function pctChange(next, previous) {

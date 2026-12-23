@@ -1,4 +1,4 @@
-import { CANONICAL_METHODOLOGY_VERSION, SUPPORTED_MODELS } from "./engine.js";
+import { CANONICAL_METHODOLOGY_VERSION, SUPPORTED_MODELS, valuationPublicationErrors } from "./engine.js";
 import { toNumber, weightedAverage } from "../domain/financialMetrics.js";
 
 export const ANALYST_BRAIN_REQUIRED_KEYS = [
@@ -38,6 +38,7 @@ export function validateAnalystBrainOutput(payload, schema = null) {
   if (payload.scenarios && typeof payload.scenarios !== "object") errors.push("scenarios must be an object.");
   if (payload.dashboardExport && typeof payload.dashboardExport !== "object") errors.push("dashboardExport must be an object.");
   validateNestedPayload(payload, errors);
+  errors.push(...valuationPublicationErrors(payload));
   return { valid: errors.length === 0, errors };
 }
 

@@ -35,7 +35,7 @@ function timingError(code, ar, en) {
 
 // No provider secrets or financial reports leave this client. The server uses
 // the existing Franklin session. Static Pages supports local imports as usual.
-export async function fetchTimingMarket({ ticker, sector, sectorSymbol } = {}) {
+export async function fetchTimingMarket({ ticker, sector, sectorSymbol, includeStatements = false } = {}) {
   if (!canFetchTimingMarket()) throw timingError("BACKEND_UNAVAILABLE",
     "الاتصال بمزود الأسعار غير مفعّل هنا. يمكنك استيراد بيانات الإغلاق.", "Market data is not connected. Import daily bars instead.");
   const symbol = String(ticker || "").trim().toUpperCase();
@@ -47,7 +47,8 @@ export async function fetchTimingMarket({ ticker, sector, sectorSymbol } = {}) {
       method: "POST", credentials: "include", cache: "no-store",
       signal: controller.signal,
       headers: { "Content-Type": "application/json", "Accept": "application/json", "Accept-Language": language },
-      body: JSON.stringify({ ticker: symbol, sector: String(sector || "").slice(0, 120), sectorSymbol: sectorSymbol || null })
+      body: JSON.stringify({ ticker: symbol, sector: String(sector || "").slice(0, 120), sectorSymbol: sectorSymbol || null,
+        ...(includeStatements === true ? { includeStatements: true } : {}) })
     });
     const data = await response.json().catch(() => null);
     if (!response.ok && data?.error?.message) {

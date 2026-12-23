@@ -211,6 +211,8 @@ export function buildEarningsRevaluationPrompt(report = {}, options = {}) {
     "أنت نظام Fair value داخل ChatGPT، وأنت المحلل المالي المسؤول عن تحليل إعلان أرباح جديد وإعادة التقييم.",
     "قبل إعادة التقييم: ابحث عن سعر السوق الموثق الحالي. إذا لم يتوفر LIVE موثق، استخدم DELAYED أو أحدث LAST_CLOSE موثق. لا تستخدم الذاكرة ولا تترك marketPrice ناقصًا.",
     "MARKET PRICE GATE — لا تُخرج JSON قبل تعبئة marketPrice.value وcurrency وasOf وpriceType وsourceId وربط sourceId بمصدر Market Data داخل sources وusedFor يتضمن marketPrice.",
+    "لسعر LIVE أو DELAYED، اكتب وقت التداول الكامل في asOf بصيغة ISO 8601 مع المنطقة الزمنية. عند تعذر توثيق الوقت استخدم آخر إغلاق موثق LAST_CLOSE بتاريخ جلسة التداول. طابق الرمز والورقة والعملة مع المصدر.",
+    "احسب yoyPct وchangePct هكذا (الجديد − السابق) ÷ القيمة المطلقة للسابق × 100. عند غياب إحدى القيمتين أو كون السابق صفرًا اترك النسبة null. وضّح تقلّص الخسارة أو اتّساعها أو التحوّل بين الربح والخسارة.",
     ticker ? `رمز السهم: ${ticker}` : "رمز السهم غير متوفر؛ لا تخترعه.",
     ticker ? `قيمة ticker داخل القالب: \"ticker\": \"${ticker}\"` : "قيمة ticker داخل القالب يجب أن تكون null.",
     `previous Analysis ID: ${format(previous.analysisId)}`,

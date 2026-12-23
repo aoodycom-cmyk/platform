@@ -1,6 +1,6 @@
 import { scoreEvaluatedCompany } from "../engines/rankingEngine.js";
 import { ANALYST_BRAIN_VERSION } from "../analystBrain/methodology.js";
-import { CANONICAL_METHODOLOGY_VERSION, runAnalystBrainEngine } from "../analystBrain/engine.js";
+import { CANONICAL_METHODOLOGY_VERSION, insolvencySignals, runAnalystBrainEngine } from "../analystBrain/engine.js";
 import { validateAnalystBrainOutput } from "../analystBrain/schemaValidator.js";
 import { calculateRangeFairValue, calculateUpside, highestValue } from "../domain/evaluatedCompanies.js";
 import { clamp, safeDiv, toNumber, weightedAverage } from "../domain/financialMetrics.js";
@@ -520,7 +520,13 @@ export function approveWorkspaceValuation(workspace, investorNotes = "") {
   if (!workspace.report) {
     return { workspace, error: "No generated valuation report is available for approval." };
   }
+  if (insolvencySignals(workspace, investorNotes || workspace.investorNotes).length || workspace.report.dataQuality?.insolvencyReview) {
+    return { workspace, error: text(workspace.report.language, "تعذّر الاعتماد. راجع إشارة الإفلاس أو الإعسار وأعد التحليل.", "Review the insolvency signal and regenerate the analysis before approval.") };
+  }
   if (workspace.report.analystBrainVersion) {
+    if (workspace.report.finalDecision?.decision === "INSUFFICIENT_DATA" || !positive(workspace.report.executiveDecision?.fairValue)) {
+      return { workspace, error: text(workspace.report.language, "يتطلب الاعتماد نموذج تقييم صالحًا وبيانات كافية.", "A valid valuation model and sufficient data are required for approval.") };
+    }
     const analystValidation = validateAnalystBrainOutput(workspace.report);
     if (!analystValidation.valid) {
       return { workspace, error: analystValidation.errors.join(" / ") };
@@ -1027,7 +1033,7 @@ function biggestAssumption(report, language) {
 function triggerText(type, conclusion, language) {
   const upside = formatPercent(conclusion.expectedUpside);
   const map = {
-    upgrade: text(language, `يرتفع القرار إذا تحسن هامش الأمان فوق المستوى الحالي (${upside}) مع ثبات جودة البيانات.`, `Upgrade if margin of safety improves above the current level (${upside}) while data quality holds.`),
+    upgrade: text(language, `تتحسن النظرة إذا زاد الصعود المتوقع عن مستواه الحالي (${upside}) مع ثبات جودة البيانات.`, `Upgrade if expected upside rises above its current level (${upside}) while data quality holds.`),
     downgrade: text(language, "ينخفض القرار إذا تدهورت الهوامش أو ارتفع WACC أو انخفضت Guidance.", "Downgrade if margins deteriorate, WACC rises, or Guidance falls."),
     break: text(language, "تنكسر الفرضية عند تدهور FCF، ضغط دائم في Operating Margin، أو Dilution جوهري.", "Thesis breaks on FCF deterioration, persistent Operating Margin pressure, or material Dilution."),
     revalue: text(language, "أعد التقييم عند صدور نتائج ربع سنوية، Guidance جديدة، أو تغير كبير في السعر.", "Revalue after quarterly results, new Guidance, or a major price move.")
@@ -1060,7 +1066,8 @@ function monitoringChecklist(workspace, language) {
 
 function parseValue(raw, definition, fullText) {
   if (definition.type === "text" || definition.type === "date") {
-    return { value: String(raw || "").trim(), confidence: raw ? 0.9 : 0.2 };
+    const value = String(raw ?? "").trim();
+    return { value, confidence: value ? 0.9 : 0.2 };
   }
   const parsed = parseNumberWithUnits(raw, definition, fullText);
   return {
@@ -1070,7 +1077,7 @@ function parseValue(raw, definition, fullText) {
 }
 
 function parseNumberWithUnits(raw, definition, fullText) {
-  let value = String(raw || "").trim();
+  let value = String(raw ?? "").trim();
   const percentValue = value.includes("%");
   const negative = /^\(.*\)$/.test(value) || /^-/.test(value);
   value = value.replace(/[()$,%]/g, "").replace(/\s+/g, " ").trim();
@@ -1620,12 +1627,14 @@ function renderReportText(report) {
   if (report?.analystBrainVersion) {
     const sections = [
       ["1. Company", `${report.company.name} (${report.company.ticker}) - ${report.company.valuationDate}`],
-      ["2. Executive Decision", `${report.executiveDecision.recommendation} / ${report.executiveDecision.confidence}% / Fair Value ${report.executiveDecision.fairValue}`],
+      ["2. Executive Decision", positive(report.executiveDecision.fairValue)
+        ? `${report.executiveDecision.recommendation} / ${report.executiveDecision.confidence}% / Fair Value ${report.executiveDecision.fairValue}`
+        : report.executiveDecision.recommendation],
       ["3. Executive Summary", report.executiveConclusion?.why || report.finalDecision?.why || ""],
       ["4. Investment Thesis", `${(report.finalDecision?.mainPositiveDrivers || []).join(" ")} ${(report.finalDecision?.mainNegativeDrivers || []).join(" ")}`],
       ["5. Company Classification", `${report.classification.classification}: ${report.classification.evidence}`],
       ["6. Business Quality", `${report.businessQuality.score}/100 ${report.businessQuality.rating}`],
-      ["7. Model Selection", report.modelSelection.selectedModels.map((item) => `${item.method}: ${item.value}`).join(" / ")],
+      ["7. Model Selection", report.modelSelection.selectedModels.map((item) => `${item.method}: ${item.fairValue}`).join(" / ") || report.modelSelection.modelPolicyStatus],
       ["8. Forecast Assumptions", Object.values(report.forecastAssumptions).map((item) => item?.why || item?.value || "").join(" ")],
       ["9. Valuation Results", report.valuationResults.map((item) => `${item.method}: ${item.value}`).join(" / ")],
       ["10. Scenario Cards", Object.values(report.scenarios).map((item) => `${item.name || "Exceptional"}: ${item.fairValue ?? "-"}`).join(" / ")],

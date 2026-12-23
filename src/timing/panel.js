@@ -126,6 +126,8 @@ export function timingPanel(report, entry, ar, market = cachedMarket(report.comp
     <div class="ft-body">
     <p>${t("قرار التحليل الأصلي","Original research")} · ${esc(raw.action || "—")} · ${bidi(report.analysisDate || "—")}</p>
     ${entry.technicalAsOf ? '<p>'+source+" · "+t("آخر جلسة","Last session")+" "+bidi(entry.technicalAsOf)+'</p>' : ""}
+    ${entry.revenueCheck === "MATCH" ? "<p>"+t("طابقت إيرادات الربع بيانات المزوّد.","Quarterly revenue matches the provider.")+"</p>"
+      : market?.source === "import" ? "<p>"+t("بيانات مستوردة. راجع الإيرادات والإفصاحات بصورة مستقلة.","Imported prices. Check revenue and filings independently.")+"</p>" : ""}
     ${!restriction ? `<dl class="ft-grid">${metric(t("هامش الأمان","Safety margin"),percent(entry.marginPct))}
       ${metric(t("سقف الخصم 20%","20% discount cap"),usd(cap))}
       ${showPlan ? metric(t("الدخول فوق","Entry above"),usd(entry.entryLow))+metric(t("بحد أقصى","Through"),usd(entry.entryHigh))+
@@ -138,7 +140,7 @@ export function timingPanel(report, entry, ar, market = cachedMarket(report.comp
         ${check(t("تفوق على القطاع","Beats sector"),"sector")}${check(t("تفوق على سوق صاعد","Beats rising market"),"market")}</ul>` : ""}
     ${technical(market,entry,ar)}
     ${details("context", t("المحفزات وشروط المراجعة","Catalysts and review triggers"),
-      item(t("موعد النتائج","Earnings date"),report.presentation?.nextEarningsDate || t("غير محدد","Not specified")) +
+      item(t("موعد النتائج","Earnings date"),entry.nextEarningsDate || t("غير محدد","Not specified")) +
       item(t("محفز تحت المتابعة","Catalyst"),catalyst) +
       (revision ? '<p>'+t("تغير الإجماع","Consensus change")+' · '+esc(revision.metric)+' · '+esc(revision.period)+' · '+percent(revision.changePercent)+'</p>' : "") +
       item(t("ما يدعم الترقية","Upgrade"),raw.upgradeTriggers?.[0]) + item(t("ما يضعف الفرضية","Downgrade"),raw.downgradeTriggers?.[0] || raw.mainRisk))}

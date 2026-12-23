@@ -57,12 +57,27 @@ test("Match by period and use the latest snapshot, withholding contradictory or 
   assert.equal(result.periodDays, 31);
   assert.equal(result.asOfDate, "2026-11-01");
   assert.equal(project(newer, { ...older, updatedSnapshotDate: newer.updatedSnapshotDate }).estimateRevisions.rows[0].conflict, true);
-  for (const missing of [{ changePct: null }, { updatedEstimate: null }, { unit: null }, { sourceId: "other" },
+  for (const missing of [{ updatedEstimate: null }, { unit: null }, { sourceId: "other" },
     { previousSnapshotDate: "2026-11-02" }, { updatedSnapshotDate: "2026-12-22" }]) {
     const row = project({ ...item, ...missing }).estimateRevisions.rows[0];
     assert.equal(row.trend, null);
     assert.equal(row.changePercent, null);
   }
+});
+
+test("A missing percentage cannot remove a priced revision, including zero and loss baselines", () => {
+  for (const [previousEstimate, updatedEstimate, direction, delta] of [
+    [2, 1.5, "down", -25], [-2, -1, "up", 50], [-2, -3, "down", -50],
+    [0, -1, "down", null], [0, 0, "flat", null], [1, 1.04, "up", 4]
+  ]) {
+    const row = project({ ...item, previousEstimate, updatedEstimate, changePct: null }).estimateRevisions.rows[0];
+    assert.equal(row.trend, direction);
+    if (delta === null) assert.equal(row.changePercent, null);
+    else assert.ok(Math.abs(row.changePercent - delta) < 1e-9);
+  }
+  const duplicate = project(item, { ...item, changePct: null }).estimateRevisions.rows[0];
+  assert.equal(duplicate.comparable, true);
+  assert.equal(duplicate.trend, "up");
 });
 
 test("Negative baselines, actual flat readings, markup injection and legacy reports", () => {

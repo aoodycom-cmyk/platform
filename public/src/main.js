@@ -1,47 +1,100 @@
+import { accountStorage, SESSION_KEY, STATE_KEY as APP_STATE_KEY } from "./state/accountScope.js";
 import { createStore } from "./state/store.js?v=earnings-header-20260905-1-experience-20261024-1-import-diagnostics-20261025-1-entry-20261221-1";
 import { mountApp } from "./ui/components.js?v=earnings-header-20260905-1-experience-20261024-1-import-diagnostics-20261025-1-entry-20261221-1";
 import { migrateFranklinState, summarizeFranklinState } from "./state/migration.js";
 
 const root = document.getElementById("app");
-const APP_STATE_KEY = "equityResearchV4State";
 const AUDIT_PREVIOUS_STATE_KEY = "franklinAuditPreviousLocalStateV1";
 
 bootFranklin();
 
 async function bootFranklin() {
   const cloud = await loadOptional("./cloud/franklinCloud.js", "Franklin Cloud");
-  let auditBootstrapError = null;
-
-  restorePreviousAuditState();
+  let cloudBootstrapError = null;
   try {
     await cloud.bootstrapAuditSnapshot?.();
   } catch (error) {
-    auditBootstrapError = error;
     recordBootIssue("audit-bootstrap", error);
+  }
+  if (/(?:^#|&)audit=/.test(window.location.hash) && !window.__FRANKLIN_AUDIT_MODE?.readOnly) {
+    // A failed or expired share must never fall through to the owner's library.
+    root.innerHTML = `<main class="mobile-app-shell" dir="rtl"><section class="panel">
+      <h2>تعذّر فتح جلسة الفحص</h2>
+      <p>تحقق من الاتصال وصلاحية الرابط ثم أعد المحاولة.</p>
+      <button class="primary-btn" type="button">إعادة المحاولة</button>
+    </section></main>`;
+    root.querySelector("button").addEventListener("click", () => window.location.reload());
+    signalBootReady(root);
+    return;
   }
 
   try {
     const auditMode = Boolean(window.__FRANKLIN_AUDIT_MODE?.readOnly && window.__FRANKLIN_BOOTSTRAP_STATE);
+    const workspace = accountStorage();
+    if (!auditMode) {
+      bindWorkspace(workspace);
+      if (cloud.showOfflineChoice?.(root)) {
+        signalBootReady(root);
+        return;
+      }
+      restorePreviousAuditState(workspace);
+      try {
+        await cloud.bootstrapCloudAccount?.();
+      } catch (error) {
+        recordBootIssue("cloud-bootstrap", error);
+        cloudBootstrapError = error;
+      }
+      if (!workspace.current()) return;
+    }
     const store = createStore(auditMode
       ? { initialState: window.__FRANKLIN_BOOTSTRAP_STATE, readOnly: true }
       : {});
+    if (cloudBootstrapError) {
+      store.state.notice = store.state.language === "ar"
+        ? "تعذّر تحميل نسخة حسابك السحابية. راجع الاتصال ثم استخدم تنزيل النسخة السحابية من إعدادات الحساب."
+        : "Cloud data could not be loaded. Reconnect and restore it from Cloud settings.";
+    }
     window.__equityResearchStore = store;
     mountApp(root, store);
     signalBootReady(root);
-    await installOptionalRuntime(store, cloud, auditBootstrapError);
+    await installOptionalRuntime(store, cloud, workspace);
   } catch (error) {
     recordBootIssue("core-boot", error);
     showBootFailure(error);
   }
 }
 
-function restorePreviousAuditState() {
+// Retire the old document before any listener can display or journal the
+// previous owner's reports under the new session (including across tabs).
+function bindWorkspace(workspace) {
+  let closing = false;
+  function check(event) {
+    if (event.type === "storage" && event.key !== SESSION_KEY && event.key !== null) return;
+    if (workspace.current()) return;
+    event.stopImmediatePropagation();
+    if (closing) return;
+    closing = true;
+    window.dispatchEvent(new Event("franklin:workspace-closing"));
+    document.body.replaceChildren();
+    delete window.__equityResearchStore;
+    try { sessionStorage.removeItem("quarterlyEarningsEntryContext"); } catch { /* unavailable */ }
+    window.location.reload();
+  }
+  window.addEventListener("franklin:account-change", check, true);
+  window.addEventListener("storage", check, true);
+  window.addEventListener("pageshow", check, true);
+  document.addEventListener("visibilitychange", check, true);
+}
+
+function restorePreviousAuditState(workspace) {
+  // Legacy audit snapshots had no account binding. Never replay them into a login.
+  if (workspace.owner) return;
   const hasAuditToken = /(?:^#|&)audit=/.test(String(window.location.hash || ""));
   try {
     if (!hasAuditToken && sessionStorage.getItem(AUDIT_PREVIOUS_STATE_KEY) !== null) {
       const previous = sessionStorage.getItem(AUDIT_PREVIOUS_STATE_KEY);
-      if (previous === "__FRANKLIN_NONE__") localStorage.removeItem(APP_STATE_KEY);
-      else localStorage.setItem(APP_STATE_KEY, previous);
+      if (previous === "__FRANKLIN_NONE__") workspace.removeItem(APP_STATE_KEY);
+      else workspace.setItem(APP_STATE_KEY, previous);
       sessionStorage.removeItem(AUDIT_PREVIOUS_STATE_KEY);
     }
   } catch (error) {
@@ -49,7 +102,7 @@ function restorePreviousAuditState() {
   }
 }
 
-async function installOptionalRuntime(store, cloud, auditBootstrapError) {
+async function installOptionalRuntime(store, cloud, workspace) {
   const earningsTable = await loadOptional(
     "./ui/earningsTableExperience.js?v=earnings-header-20260905-1-experience-20261024-1",
     "Earnings table experience"
@@ -76,18 +129,11 @@ async function installOptionalRuntime(store, cloud, auditBootstrapError) {
 
   await installFinancialGuards(store);
   await installQuarterlyResolver(store);
+  if (!workspace.current()) return;
   try {
     cloud.mountCloudControls?.(store);
   } catch (error) {
     recordBootIssue("cloud-controls", error);
-  }
-
-  if (auditBootstrapError) {
-    store.set({
-      notice: store.state.language === "ar"
-        ? `تعذر فتح جلسة الفحص: ${String(auditBootstrapError?.message || auditBootstrapError)}`
-        : `Could not open audit session: ${String(auditBootstrapError?.message || auditBootstrapError)}`
-    });
   }
 
   await installPwaRuntime(store);
@@ -193,7 +239,7 @@ function showBootFailure(error) {
   root.querySelector("[data-action='export-raw-state']")?.addEventListener("click", () => exportRawState(raw, diagnosticId));
 }
 
-function safeRawState() { try { return localStorage.getItem(APP_STATE_KEY) || ""; } catch { return ""; } }
+function safeRawState() { try { return window.__FRANKLIN_AUDIT_MODE?.readOnly ? "" : accountStorage().getItem(APP_STATE_KEY) || ""; } catch { return ""; } }
 function safeSummary(raw) { try { return summarizeFranklinState(migrateFranklinState(JSON.parse(raw || "{}")).state); } catch { return { tickerCount: 0, reportCount: 0, historicalRequirementSetCount: 0 }; } }
 function metric(label, value) { return `<div class="settings-status"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`; }
 function exportRawState(raw, diagnosticId) { const blob = new Blob([raw || "{}"], { type: "application/json" }); const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = `${diagnosticId}-raw-state.json`; link.click(); URL.revokeObjectURL(url); }

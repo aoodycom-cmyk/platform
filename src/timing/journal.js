@@ -1,4 +1,4 @@
-import { ENTRY_POLICY, lastCompletedSession } from "./engine.js";
+import { ENTRY_POLICY, earningsHold, lastCompletedSession } from "./engine.js";
 
 // Device-local observations, never part of the original report or a cloud export.
 // One paper observation per breakout, independent of later recommendations.
@@ -132,6 +132,9 @@ function outcomeFor(event, stock, benchmark, sessionDays, previousSession) {
   const fill = stock.get(entryDate)?.open;
   const spyOpen = benchmark.get(entryDate)?.open;
   if (!positive(fill) || !positive(spyOpen)) return unknown;
+  // Evaluate the calendar known at the signal, not the time of the next app
+  // visit. An earnings date learned after a fill cannot revise that fill.
+  if (earningsHold(event.nextEarningsDate, entryDate)) return { status: "missed", cause: "earnings" };
   if (event.cancelAt && !eligibleBeforeCancel(entryDate, event.cancelAt)) return { status: "missed", cause: "cancelled" };
   if (fill <= event.entryLow || fill > event.entryHigh) return { status: "missed", cause: "outside", entryDate, opening: fill };
   if (untilOpen.length > ENTRY_POLICY.sessions) return { status: "missed", cause: "expired" };
@@ -207,6 +210,7 @@ export function recordEvent({ report, entry, market, now = new Date() } = {}) {
     added = {
       at, status, action, triggerDate, technicalAsOf, anchorClose,
       analysisDate: date(report.analysisDate), asOf: date(entry.asOf), price: amount(entry.price),
+      nextEarningsDate: date(entry.nextEarningsDate),
       entryLow: amount(entry.entryLow), entryHigh: amount(entry.entryHigh), invalidation: amount(entry.invalidation),
       reason: text(entry.reason), reasonEn: text(entry.reasonEn),
       unread: Boolean(latest && book.enabled),

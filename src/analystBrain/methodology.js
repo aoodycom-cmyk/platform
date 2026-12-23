@@ -73,3 +73,26 @@ function parseSchema(files) {
     return null;
   }
 }
+
+// Both internal valuation paths require a dedicated model for these activities.
+export function unsupportedValuationClass(sector = "", industry = "", business = "") {
+  const activity = String(sector) + " " + String(industry);
+  const structure = String(industry) + " " + String(business);
+  if (/\breits?\b|real estate investment trust|صندوق استثمار عقاري|صناديق الاستثمار العقاري|الريت/i.test(activity)) return "REIT";
+  if (/^holdings?$/i.test(industry) || /\b(?:holding (?:company|companies)|conglomerates?)\b|شركة قابضة|الشركات القابضة/i.test(structure)) return "Holding Company";
+  if (/\b(?:banks?|banking|insurance|financials?|asset management|brokers?|brokerage)\b|بنوك|مصارف|مصرفي|تأمين|بنك|الخدمات المالية/i.test(activity)) return "Financial Institution";
+  return null;
+}
+
+export function insolvencySignalFields(fields) {
+  return Object.keys(fields).filter(key => {
+    const content = String(fields[key] || "").normalize("NFKC")
+      .replace(/[\u0640\u064b-\u065f]/g, "").replace(/[إأآ]/g, "ا")
+      .replace(/[٠-٩]/g, digit => String("٠١٢٣٤٥٦٧٨٩".indexOf(digit)));
+    // Ignore only explicit denials. A second, independent warning must still block.
+    const unresolved = content
+      .replace(/\b(?:no (?:evidence of )?|not (?:in )?|(?:has not|hasn't|never) filed (?:for )?)(?:bankrupt(?:cy)?|insolven(?:cy|t)|chapter[\s-]*(?:7|11|15))\b/gi, "")
+      .replace(/(?:لم (?:تعلن|تطلب|تقدم)(?: الشركة)?(?: طلب)?|لا يوجد(?: طلب)?|نفت الشركة(?: خبر)?) (?:ال)?افلاس(?:ها)?/g, "");
+    return /\b(?:bankrupt(?:cy|cies)?|insolven(?:cy|t)|chapter[\s-]*(?:7|11|15)|receivership)\b|افلاس|مفلسة|اعسار|التصفية القضائية|الفصل (?:الحادي عشر|11)/i.test(unresolved);
+  });
+}

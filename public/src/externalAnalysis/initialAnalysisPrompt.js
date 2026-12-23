@@ -194,6 +194,8 @@ export function buildInitialAnalysisPrompt(options = {}) {
     "Fair value / ChatGPT هو نظام التحليل المالي المسؤول عن البحث والتفسير والتقييم.",
     "قبل التحليل: ابحث في الويب عن سعر السوق الحالي الموثق للسهم المطلوب. إذا لم يتوفر سعر LIVE موثق، استخدم أحدث LAST_CLOSE موثق. لا تستخدم الذاكرة ولا تترك السعر null.",
     "MARKET PRICE GATE — يمنع إخراج JSON حتى تملأ الحقول الخمسة التالية: marketPrice.value وmarketPrice.currency وmarketPrice.asOf وmarketPrice.priceType وmarketPrice.sourceId.",
+    "لسعر LIVE أو DELAYED، اكتب وقت التداول الكامل في asOf بصيغة ISO 8601 مع المنطقة الزمنية. عند تعذر توثيق الوقت استخدم آخر إغلاق موثق LAST_CLOSE بتاريخ جلسة التداول. طابق الرمز والورقة والعملة مع المصدر.",
+    "احسب yoyPct وchangePct هكذا (الجديد − السابق) ÷ القيمة المطلقة للسابق × 100. عند غياب إحدى القيمتين أو كون السابق صفرًا اترك النسبة null. وضّح تقلّص الخسارة أو اتّساعها أو التحوّل بين الربح والخسارة.",
     "أنشئ داخل sources مصدر Market Data مطابقًا لـ marketPrice.sourceId، واجعل usedFor يحتوي القيمة الحرفية marketPrice. يجب أن يكون رابط المصدر مباشرًا وتاريخ المصدر موافقًا للسعر.",
     "مثال بنيوي فقط بلا أرقام قابلة للنسخ: ضع داخل marketPrice الحقول value وcurrency وasOf وpriceType وsourceId؛ ثم أنشئ مصدرًا مطابقًا بمعرّف مثل MKT1 ونوع Market Data وusedFor يتضمن marketPrice.",
     "اشرح الشركة للمستثمر الذكي غير المتخصص.",

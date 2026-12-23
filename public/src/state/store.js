@@ -1,3 +1,4 @@
+import { accountStorage, STATE_KEY as STORAGE_KEY } from "./accountScope.js";
 import { clearMarket } from "../timing/marketStore.js";
 import { clearJournal } from "../timing/journal.js";
 import { hasComparableRiskScore } from "../externalAnalysis/riskScoreContract.js";
@@ -78,12 +79,11 @@ import {
   updateWorkspaceField
 } from "../valuationWorkflow/workflow.js";
 
-const STORAGE_KEY = "equityResearchV4State";
-
 export function createStore(options = {}) {
   const readOnly = Boolean(options.readOnly);
-  const saved = options.initialState === undefined ? load() : migrateFranklinState(options.initialState).state;
-  const initialLanguage = normalizeLanguage(saved.language || localStorage.getItem("equityResearchLanguage") || "ar");
+  const storage = accountStorage();
+  const saved = options.initialState === undefined ? load(storage) : migrateFranklinState(options.initialState).state;
+  const initialLanguage = normalizeLanguage(saved.language || (!readOnly && storage.getItem("equityResearchLanguage")) || "ar");
   setLanguageContext(initialLanguage);
   const initialManualInputs = saved.manualInputs || { averageCost: "", morningstarFairValue: "", notes: "" };
   const initialEvaluatedCompanies = rankEvaluatedCompanies(Array.isArray(saved.evaluatedCompanies) ? saved.evaluatedCompanies : []).map(({ rankingPosition, ...item }) => item);
@@ -127,7 +127,7 @@ export function createStore(options = {}) {
     stateRevision: Number.isSafeInteger(saved.stateRevision) ? saved.stateRevision : 0,
     storageConflict: null,
     bootDiagnostics: saved.__franklinMigration || null,
-    localBackupRegistry: findLocalFranklinBackups(localStorage),
+    localBackupRegistry: readOnly ? [] : findLocalFranklinBackups(storage),
     externalImport: createExternalImportState(),
     earningsUpdate: createEarningsUpdateState(),
     externalReportSelection: saved.externalReportSelection || null,
@@ -155,7 +155,7 @@ export function createStore(options = {}) {
     const stateRevision = expectedRevision + 1;
     const nextState = { ...state, ...resolvedPatch, stateRevision };
     try {
-      persist(nextState, expectedRevision);
+      persist(storage, nextState, expectedRevision);
     } catch (error) {
       if (error?.code === "FRANKLIN_STORAGE_CONFLICT") {
         state.storageConflict = {
@@ -1501,25 +1501,29 @@ export function createStore(options = {}) {
   }
 
   async function clearLocalData() {
-    createLocalStateBackup(localStorage, localStorage.getItem(STORAGE_KEY), "manual-clear");
+    if (readOnly) return;
+    createLocalStateBackup(storage, storage.getItem(STORAGE_KEY), "manual-clear");
     clearJournal();
     await clearMarket();
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem("equityResearchLanguage");
+    storage.removeItem(STORAGE_KEY);
+    storage.removeItem("equityResearchLanguage");
     window.sessionStorage?.clear();
     window.location.reload();
   }
 
   function createInvestmentBackup() {
+    storage.assertCurrent();
     return createInvestmentDataBackup(state);
   }
 
   function refreshLocalBackupRegistry() {
-    set({ localBackupRegistry: findLocalFranklinBackups(localStorage) });
+    if (readOnly) return;
+    set({ localBackupRegistry: findLocalFranklinBackups(storage) });
   }
 
   function previewLocalBackupRestore(key) {
-    const result = readLocalFranklinBackup(localStorage, key);
+    if (readOnly) return;
+    const result = readLocalFranklinBackup(storage, key);
     if (!result.valid) {
       set({
         restorePreview: { valid: false, errors: result.errors || ["Backup could not be read."], backup: null, preview: null },
@@ -1572,6 +1576,7 @@ export function createStore(options = {}) {
   }
 
   function restoreInvestmentBackup(mode = "merge") {
+    if (readOnly) return;
     if (!state.restorePreview?.valid || !state.restorePreview.backup) return;
     const next = mode === "replace"
       ? replaceInvestmentDataBackup(state, state.restorePreview.backup)
@@ -1586,13 +1591,13 @@ export function createStore(options = {}) {
       });
       return;
     }
-    createLocalStateBackup(localStorage, localStorage.getItem(STORAGE_KEY), "pre-restore");
+    createLocalStateBackup(storage, storage.getItem(STORAGE_KEY), "pre-restore");
     const normalizedExternalAnalyses = normalizeExternalAnalysesCollection(migrated.externalAnalyses || {});
     set({
       ...migrated,
       externalAnalyses: normalizedExternalAnalyses,
       historicalRequirementSets: normalizeHistoricalRequirementSets(migrated.historicalRequirementSets || {}, normalizedExternalAnalyses),
-      localBackupRegistry: findLocalFranklinBackups(localStorage),
+      localBackupRegistry: readOnly ? [] : findLocalFranklinBackups(storage),
       restorePreview: null,
       notice: state.language === "ar"
         ? (mode === "replace" ? "تم استبدال بيانات Franklin من النسخة الاحتياطية." : "تم دمج النسخة الاحتياطية مع بيانات Franklin الحالية.")
@@ -1601,9 +1606,10 @@ export function createStore(options = {}) {
   }
 
   function setLanguage(language) {
+    if (readOnly) return;
     const normalized = normalizeLanguage(language);
     setLanguageContext(normalized);
-    localStorage.setItem("equityResearchLanguage", normalized);
+    storage.setItem("equityResearchLanguage", normalized);
     const research = runEquityResearch(state.company, state.manualInputs);
     set({
       language: normalized,
@@ -1870,11 +1876,11 @@ function normalizeEvaluatedSort(sort) {
   return sort;
 }
 
-function load() {
-  return migrateStoredFranklinState(localStorage, STORAGE_KEY).state;
+function load(storage) {
+  return migrateStoredFranklinState(storage, STORAGE_KEY).state;
 }
 
-function persist(state, expectedRevision) {
+function persist(storage, state, expectedRevision) {
   const serialized = JSON.stringify({
     stateSchemaVersion: FRANKLIN_STATE_SCHEMA_VERSION,
     stateRevision: state.stateRevision,
@@ -1900,7 +1906,7 @@ function persist(state, expectedRevision) {
     watchList: state.watchList,
     watchDraft: state.watchDraft
   });
-  const previous = localStorage.getItem(STORAGE_KEY);
+  const previous = storage.getItem(STORAGE_KEY);
   const actualRevision = readPersistedRevision(previous);
   if (actualRevision !== expectedRevision) {
     const error = new Error(`Franklin state changed in another tab (expected revision ${expectedRevision}, found ${actualRevision}).`);
@@ -1910,12 +1916,12 @@ function persist(state, expectedRevision) {
     throw error;
   }
   try {
-    localStorage.setItem(STORAGE_KEY, serialized);
-    if (localStorage.getItem(STORAGE_KEY) !== serialized) throw new Error("Persistent storage verification failed.");
+    storage.setItem(STORAGE_KEY, serialized);
+    if (storage.getItem(STORAGE_KEY) !== serialized) throw new Error("Persistent storage verification failed.");
   } catch (error) {
     try {
-      if (previous === null) localStorage.removeItem(STORAGE_KEY);
-      else localStorage.setItem(STORAGE_KEY, previous);
+      if (previous === null) storage.removeItem(STORAGE_KEY);
+      else storage.setItem(STORAGE_KEY, previous);
     } catch {
       // Preserve the original storage exception; rollback is best-effort.
     }

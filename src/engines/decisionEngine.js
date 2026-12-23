@@ -1,4 +1,4 @@
-import { clamp, hasNumber, money, percent, toNumber } from "../domain/financialMetrics.js";
+import { calculateMarginOfSafety, clamp, hasNumber, money, percent, toNumber } from "../domain/financialMetrics.js";
 import { engineReport, factor } from "./engineUtils.js";
 
 const DECISION_WEIGHTS = {
@@ -13,7 +13,7 @@ const DECISION_WEIGHTS = {
 
 export function runDecision({ company, valuation, quality, growth, management, moat, risk, dataCompleteness }) {
   const price = toNumber(company.quote?.price);
-  const marginOfSafety = valuation.marginOfSafety;
+  const marginOfSafety = calculateMarginOfSafety(valuation.compositeFairValue, price);
   const valuationScore = hasNumber(marginOfSafety) ? clamp(50 + marginOfSafety * 160) : 50;
   const components = {
     valuation: valuationScore,
@@ -27,9 +27,9 @@ export function runDecision({ company, valuation, quality, growth, management, m
   const compositeScore = Math.round(Object.entries(DECISION_WEIGHTS).reduce((sum, [key, weight]) => {
     return sum + components[key] * weight;
   }, 0));
-  const hasActionableData = dataCompleteness.score >= 70 && valuation.methods.length >= 2 && hasNumber(price) && price > 0;
-  const label = chooseLabel({ hasActionableData, compositeScore, marginOfSafety, riskScore: risk.score });
-  const confidence = decisionConfidence({ valuation, quality, growth, management, moat, risk, dataCompleteness, hasActionableData });
+  const hasActionableData = !valuation.blocked && dataCompleteness.score >= 70 && valuation.methods.length >= 2 && hasNumber(marginOfSafety);
+  const label = valuation.blocked ? "INSUFFICIENT_DATA" : chooseLabel({ hasActionableData, compositeScore, marginOfSafety, riskScore: risk.score });
+  const confidence = valuation.blocked ? 0 : decisionConfidence({ valuation, quality, growth, management, moat, risk, dataCompleteness, hasActionableData });
   const addBelow = hasNumber(valuation.compositeFairValue) ? valuation.compositeFairValue * 0.82 : null;
   const reduceAbove = hasNumber(valuation.compositeFairValue) ? valuation.compositeFairValue * 1.18 : null;
   const positionSize = positionSizeFor({ label, confidence, riskScore: risk.score, hasActionableData });
@@ -126,6 +126,7 @@ function exitThesis(label, status) {
 }
 
 function explainDecision({ label, status, compositeScore, marginOfSafety, valuation, dataCompleteness }) {
+  if (valuation.blocked) return valuation.blocked;
   if (status === "INSUFFICIENT_DATA") {
     return `Rated HOLD because the data completeness score is ${dataCompleteness.score}/100 and only ${valuation.methods.length} valuation methods are available.`;
   }

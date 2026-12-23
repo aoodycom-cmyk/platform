@@ -103,6 +103,20 @@ export function createAppServer(options = {}) {
           return;
         }
         await checkRateLimit(request, response, rateStore, env, `${request.method}:${url.pathname}`, rateLimitFor(url.pathname, env));
+        // The existing private login is shared. It cannot prove membership.
+        // A commercial host must resolve an independent authenticated owner.
+        if (env.FRANKLIN_REQUIRE_SUBSCRIPTION === "true") {
+          if (!options.subscriptionLedger || typeof options.resolveSubscriber !== "function") {
+            throw new HttpError(503, "BILLING_UNAVAILABLE");
+          }
+          const owner = await options.resolveSubscriber(request);
+          if (!owner) throw new HttpError(401, "AUTH_REQUIRED");
+          const membership = options.subscriptionLedger.status(owner);
+          if (request.method === "GET" && url.pathname === "/api/subscription") {
+            return sendJson(response, 200, { ...membership, invoices: options.subscriptionLedger.invoices(owner) });
+          }
+          if (membership.active !== true) throw new HttpError(403, "SUBSCRIPTION_REQUIRED");
+        }
       }
 
       if (request.method === "POST" && url.pathname === "/api/search") {
@@ -629,15 +643,32 @@ async function handleTimingMarket(request, response, env, fetchImpl, cache, now)
     const data = await fetchFmp(`/stable/historical-price-eod/full?symbol=${encodeURIComponent(symbol)}&from=${from}&to=${to}`, env.FMP_API_KEY, fetchImpl);
     return { bars: normalizeDailyPrices(data, symbol, from, to), fetchedAt: now.toISOString() };
   });
-  const [stock, benchmark, sector] = await Promise.all([
-    series(ticker), series("SPY").catch(() => null), sectorSymbol ? series(sectorSymbol).catch(() => null) : null
+  // Only the ticker goes upstream. Ask for separately reported revenue, not
+  // any value or link supplied by an analyst. Keep failed lookups retryable.
+  const statements = () => cachedHistory(cache, "quarterly:" + ticker, async () => {
+    const data = await fetchFmp(`/stable/income-statement?symbol=${encodeURIComponent(ticker)}&period=quarter&limit=8`, env.FMP_API_KEY, fetchImpl);
+    if (!Array.isArray(data) || !data.length) throw new HttpError(502, "MALFORMED_PROVIDER_RESPONSE");
+    return data.map(row => {
+      if (row?.symbol !== ticker || !/^Q[1-4]$/.test(row.period) || !/^\d{4}$/.test(row.fiscalYear) ||
+          !/^[A-Z]{3}$/.test(row.reportedCurrency) || !Number.isFinite(row.revenue) ||
+          ![row.date, row.filingDate].every(date => typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+            Number.isFinite(Date.parse(date)) && new Date(date).toISOString().startsWith(date))) {
+        throw new HttpError(502, "MALFORMED_PROVIDER_RESPONSE");
+      }
+      const { symbol, period, fiscalYear, date, reportedCurrency, filingDate, revenue } = row;
+      return { symbol, period, fiscalYear, date, reportedCurrency, filingDate, revenue };
+    });
+  });
+  const [stock, benchmark, sector, quarterly] = await Promise.all([
+    series(ticker), series("SPY").catch(() => null), sectorSymbol ? series(sectorSymbol).catch(() => null) : null,
+    body.includeStatements === true ? statements().catch(() => null) : undefined
   ]);
   // Never substitute the broad market for missing sector data or manufacture
   // an aligned price. The decision engine requires actual matching sessions.
   sendJson(response, 200, {
     ticker, currency: "USD", source: "FMP", priceBasis: "SPLIT_ADJUSTED", asOf: stock.bars.at(-1).date,
     fetchedAt: stock.fetchedAt, bars: stock.bars, benchmarkSymbol: "SPY", benchmarkBars: benchmark?.bars || [],
-    sectorSymbol, sectorBars: sector?.bars || []
+    sectorSymbol, sectorBars: sector?.bars || [], statements: quarterly
   });
 }
 
@@ -973,6 +1004,8 @@ function sendText(response, status, body, contentType) {
 function userMessage(code, request) {
   const language = preferredLanguage(request);
   const messages = {
+    BILLING_UNAVAILABLE: ["Membership verification unavailable.", "تعذر التحقق من الاشتراك."],
+    SUBSCRIPTION_REQUIRED: ["An active subscription is required.", "يلزم اشتراك نشط."],
     ACCESS_PASSWORD_MISSING: ["Private access password is not configured on the server.", "لم يتم ضبط كلمة دخول التطبيق على الخادم."],
     AUTH_REQUIRED: ["Please sign in to open Franklin Research.", "سجل الدخول أولًا لفتح Franklin Research."],
     COMPANY_NOT_FOUND: ["Company was not found by the market data provider.", "لم يتم العثور على الشركة لدى مزود بيانات السوق."],
