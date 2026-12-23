@@ -12,7 +12,8 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Runner package downloads can take over ten minutes before tests start.
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,8 +31,8 @@ jobs:
       - name: Install
         run: npm ci --ignore-scripts
 
-      - name: Install Chrome test runtime
-        run: npx playwright install --with-deps chromium
+      - name: Install Chromium and WebKit in one dependency pass
+        run: npx playwright install --with-deps chromium webkit
 
       - name: Build public bundle
         run: npm run build
@@ -59,9 +60,6 @@ jobs:
           FRANKLIN_TEST_POSTGRES: "1"
           FRANKLIN_UX_ARTIFACT_DIR: artifacts/experience-review
         run: npm test
-
-      - name: Install Safari-compatible test runtime
-        run: npx playwright install --with-deps webkit
 
       - name: Verify WebKit mobile journeys
         env:
