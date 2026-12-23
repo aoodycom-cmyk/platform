@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -67,6 +69,27 @@ jobs:
           FRANKLIN_TEST_POSTGRES: "1"
           FRANKLIN_UX_ARTIFACT_DIR: artifacts/experience-review
         run: npm run test:e2e
+
+      - name: Install local Supabase CLI for private server tests
+        uses: supabase/setup-cli@d347ba47d3fb7eeeddbbc793bc8d4779caf773ea # v1.5.0
+        with:
+          version: 2.89.0
+
+      - name: Verify private access and cross-browser sync against isolated Supabase
+        run: |
+          set -euo pipefail
+          supabase --help >/dev/null
+          supabase init --help >/dev/null
+          supabase start --help >/dev/null
+          supabase status --help >/dev/null
+          supabase stop --help >/dev/null
+          cd "$(mktemp -d "$RUNNER_TEMP/franklin-XXXXXXXX")"
+          supabase init
+          mkdir -p supabase/migrations
+          cp "$GITHUB_WORKSPACE"/supabase/migrations/*.sql supabase/migrations/
+          trap 'supabase stop --no-backup >/dev/null' EXIT
+          supabase start -x studio,edge-runtime,logflare,vector,supavisor,postgres-meta,imgproxy,realtime,storage-api >/dev/null
+          node "$GITHUB_WORKSPACE/scripts/verify-private-cloud.mjs"
 
       - name: Retain interface review captures
         if: always()

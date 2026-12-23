@@ -1,5 +1,6 @@
 import { createCompanyShell } from "../data/sampleData.js";
-import { createDataField, hasUsableValue, isDataField, missingField, readFieldValue, selectField, SOURCES, statusFromTimestamp, UPDATE_STATUS } from "./fields.js";
+import { toNumber } from "../domain/financialMetrics.js";
+import { createDataField, hasUsableValue, isDataField, missingField, readFieldValue, SOURCES, statusFromTimestamp, UPDATE_STATUS } from "./fields.js";
 import { PROVIDER_TYPES, providerConfidence } from "./providerContracts.js";
 
 const FINANCIAL_FIELDS = [
@@ -39,13 +40,13 @@ const CORE_HEALTH_FIELDS = [
 
 export function buildUnifiedDataCompany(rawCompany, options = {}) {
   const baseCompany = rawCompany || createCompanyShell(options.ticker);
-  const source = options.source || inferFallbackSource(baseCompany);
+  const source = options.source || baseCompany.dataPlatform?.activeSource || inferFallbackSource(baseCompany);
   const provider = options.provider || defaultProviderForSource(source);
-  const timestamp = options.timestamp || baseCompany.quote?.updatedAt || new Date().toISOString();
+  const timestamp = source === SOURCES.MISSING ? null : options.timestamp || baseCompany.dataPlatform?.updatedAt || baseCompany.quote?.updatedAt || null;
   const manualInputs = options.manualInputs || {};
-  const previousCompany = options.previousCompany || null;
+  const previousCompany = baseCompany.ticker && options.previousCompany?.ticker === baseCompany.ticker ? options.previousCompany : null;
   const fields = {};
-  const quote = wrapQuote(baseCompany.quote || {}, { source, timestamp, provider, fields });
+  const quote = wrapQuote(baseCompany.quote || {}, { source, timestamp: baseCompany.quote?.updatedAt || timestamp, provider, fields });
   const consensus = wrapConsensus(baseCompany.consensus || {}, { source, timestamp, provider, fields });
   const financials = wrapFinancialRows(baseCompany.financials || [], { source, timestamp, provider, fields });
   const manualFields = wrapManualFields(manualInputs, fields);
@@ -119,12 +120,13 @@ export function getField(company, key) {
 }
 
 function wrapQuote(quote, context) {
+  const price = providerField(quote.price, "quote.price", PROVIDER_TYPES.QUOTE, context, 2);
   return {
-    price: register(context.fields, "quote.price", providerField(quote.price, "quote.price", PROVIDER_TYPES.QUOTE, context, 2)),
+    price: register(context.fields, "quote.price", price),
     marketCap: register(context.fields, "quote.marketCap", providerField(quote.marketCap, "quote.marketCap", PROVIDER_TYPES.QUOTE, context, 2)),
     changePercent: register(context.fields, "quote.changePercent", providerField(quote.changePercent, "quote.changePercent", PROVIDER_TYPES.QUOTE, context, 2)),
     enterpriseValue: register(context.fields, "quote.enterpriseValue", providerField(quote.enterpriseValue, "quote.enterpriseValue", PROVIDER_TYPES.QUOTE, context, 2)),
-    updatedAt: quote.updatedAt || context.timestamp
+    updatedAt: price.timestamp
   };
 }
 
@@ -169,20 +171,20 @@ function wrapFinancialRow(row, context, period, statement) {
 }
 
 function wrapManualFields(manualInputs, fields) {
-  const hasMorningstar = hasUsableValue(manualInputs.morningstarFairValue);
-  const hasAverageCost = hasUsableValue(manualInputs.averageCost);
-  const morningstar = createDataField(manualInputs.morningstarFairValue, {
+  const hasMorningstar = hasNumericData(manualInputs.morningstarFairValue);
+  const hasAverageCost = hasNumericData(manualInputs.averageCost);
+  const morningstar = createDataField(hasMorningstar ? manualInputs.morningstarFairValue : null, {
     field: "manual.morningstarFairValue",
     source: hasMorningstar ? SOURCES.MANUAL : SOURCES.MISSING,
-    confidence: 70,
+    confidence: hasMorningstar ? 70 : 0,
     updateStatus: hasMorningstar ? UPDATE_STATUS.MANUAL : UPDATE_STATUS.MISSING,
     providerType: PROVIDER_TYPES.RESEARCH,
     timestamp: hasMorningstar ? new Date().toISOString() : null
   });
-  const averageCost = createDataField(manualInputs.averageCost, {
+  const averageCost = createDataField(hasAverageCost ? manualInputs.averageCost : null, {
     field: "manual.averageCost",
     source: hasAverageCost ? SOURCES.MANUAL : SOURCES.MISSING,
-    confidence: 70,
+    confidence: hasAverageCost ? 70 : 0,
     updateStatus: hasAverageCost ? UPDATE_STATUS.MANUAL : UPDATE_STATUS.MISSING,
     providerType: PROVIDER_TYPES.RESEARCH,
     timestamp: hasAverageCost ? new Date().toISOString() : null
@@ -250,21 +252,32 @@ function mergeRows(previousRows = [], currentRows = []) {
   return [...rows.values()].sort((a, b) => String(b.date || b.year || "").localeCompare(String(a.date || a.year || "")));
 }
 
+function hasNumericData(value) {
+  return hasUsableValue(value) && Number.isFinite(toNumber(value));
+}
+
 function providerField(value, field, providerType, context, staleAfterDays) {
-  const candidate = createDataField(value, {
+  const usable = field === "consensus.rating" ? hasUsableValue(value) : hasNumericData(value);
+  if (!usable) return missingField(field, { providerType });
+  // A cached field keeps its own evidence, even when another field was refreshed.
+  if (isDataField(value)) {
+    let status = value.updateStatus;
+    if (value.conflicts?.length) status = UPDATE_STATUS.CONFLICT;
+    else if (status === UPDATE_STATUS.FRESH) {
+      status = statusFromTimestamp(value, value.timestamp, staleAfterDays, value.source === SOURCES.MANUAL);
+    }
+    return { ...value, field, providerType, updateStatus: status };
+  }
+  return createDataField(value, {
     field,
     source: context.source,
     timestamp: context.timestamp,
     confidence: providerConfidence(context.provider, providerType),
-    updateStatus: statusFromTimestamp(value, context.timestamp, staleAfterDays),
+    updateStatus: statusFromTimestamp(value, context.timestamp, staleAfterDays, context.source === SOURCES.MANUAL),
     providerType,
     statement: context.statement || "",
     period: context.period || "",
     fiscalPeriod: context.fiscalPeriod || ""
-  });
-  return selectField(field, [candidate], {
-    providerType,
-    source: SOURCES.MISSING
   });
 }
 
@@ -359,9 +372,9 @@ function stripPriorVersions(row) {
 }
 
 function inferFallbackSource(company) {
-  const hasQuote = hasUsableValue(company.quote?.price) || hasUsableValue(company.quote?.marketCap);
-  const hasFinancials = Array.isArray(company.financials) && company.financials.some((row) => FINANCIAL_FIELDS.some((field) => hasUsableValue(row[field])));
-  const hasConsensus = hasUsableValue(company.consensus?.target);
+  const hasQuote = ["price", "marketCap", "enterpriseValue", "changePercent"].some((field) => hasNumericData(company.quote?.[field]));
+  const hasFinancials = Array.isArray(company.financials) && company.financials.some((row) => FINANCIAL_FIELDS.some((field) => hasNumericData(row[field])));
+  const hasConsensus = ["target", "low", "high"].some((field) => hasNumericData(company.consensus?.[field]));
   return hasQuote || hasFinancials || hasConsensus ? SOURCES.MANUAL : SOURCES.MISSING;
 }
 

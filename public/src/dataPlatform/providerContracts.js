@@ -59,10 +59,14 @@ export function createFmpProvider() {
     },
     async loadCompany(ticker) {
       const data = await loadFmpPayload(ticker);
+      const returnedTicker = data?.company?.ticker;
+      if (typeof returnedTicker !== "string" || !returnedTicker.trim() || returnedTicker.trim().toUpperCase() !== String(ticker).trim().toUpperCase()) {
+        throw new Error("MALFORMED_PROVIDER_RESPONSE");
+      }
       return {
         company: data.company,
         source: this.name,
-        timestamp: data.provider?.timestamp || new Date().toISOString(),
+        timestamp: data.provider?.timestamp || null,
         provider: data.provider || {
           id: this.id,
           name: this.name,

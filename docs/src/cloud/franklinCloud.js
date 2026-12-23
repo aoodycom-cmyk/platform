@@ -27,8 +27,16 @@ function parseJson(value, fallback = null) {
   }
 }
 
-function apiError(payload, fallback) {
-  return new Error(payload?.msg || payload?.message || payload?.error_description || payload?.error || fallback);
+function apiError(payload, fallback, status) {
+  const error = new Error(payload?.msg || payload?.message || payload?.error_description || payload?.error || fallback);
+  error.status = status;
+  error.temporary = fallback === "INVALID_AUTH_RESPONSE" || [408, 425, 429].includes(status) || status >= 500;
+  return error;
+}
+
+function transient(error) {
+  return error?.temporary || error?.name === "TimeoutError" || error?.name === "AbortError" ||
+    (error instanceof TypeError && /network|fetch|load failed|offline|terminat/i.test(error.message));
 }
 
 let authAttempt = 0;
@@ -90,8 +98,9 @@ async function authRequest(path, body, signal) {
     signal,
     body: JSON.stringify(body)
   });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw apiError(payload, `AUTH_${response.status}`);
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw apiError(payload, `AUTH_${response.status}`, response.status);
+  if (!payload || typeof payload !== "object") throw apiError(null, "INVALID_AUTH_RESPONSE");
   return payload;
 }
 
@@ -128,7 +137,8 @@ export async function refreshCloudSession() {
     const payload = await authRequest("/auth/v1/token?grant_type=refresh_token", { refresh_token: current.refresh_token }, globalThis.AbortSignal?.timeout?.(3500));
     scope.assertCurrent();
     if (getCloudSession()?.refresh_token !== current.refresh_token) return getCloudSession();
-    if (!payload.access_token || (payload.user && accountId(payload) !== scope.owner)) throw new Error("AUTH_REQUIRED");
+    if (!payload.access_token) throw apiError(null, "INVALID_AUTH_RESPONSE");
+    if (payload.user && accountId(payload) !== scope.owner) throw new Error("AUTH_REQUIRED");
     saveSession({ ...current, ...payload, expires_at: payload.expires_at, franklinLogin: current.franklinLogin });
     return getCloudSession();
   })().finally(() => { if (refreshing === task) refreshing = undefined; });
@@ -148,7 +158,11 @@ export async function ensureCloudSession() {
   try {
     const refreshed = await refreshCloudSession();
     if (refreshed && scope.current()) return refreshed;
-  } catch { /* Only the original session may be expired below. */ }
+  } catch (error) {
+    // No server rejection was received. Preserve the session for retry, but
+    // never use the expired access token to authorize a request.
+    if (scope.current() && ![400, 401, 403].includes(error?.status) && error?.message !== "AUTH_REQUIRED") throw error;
+  }
   if (scope.current() && session.access_token === getCloudSession()?.access_token) saveSession(null);
   return null;
 }
@@ -160,7 +174,7 @@ export async function signOutCloud() {
   saveSession(null);
   if (session?.access_token) {
     const { url, key } = config();
-    await fetch(`${url}/auth/v1/logout`, {
+    await fetch(`${url}/auth/v1/logout?scope=local`, {
       method: "POST", keepalive: true,
       headers: { apikey: key, Authorization: `Bearer ${session.access_token}` }
     }).catch(() => undefined);
@@ -174,6 +188,7 @@ async function authedFetch(path, options = {}, scope = accountStorage()) {
   if (!session?.access_token || accountId(session) !== scope.owner) throw new Error("AUTH_REQUIRED");
   const { url, key } = config();
   const response = await fetch(`${url}${path}`, {
+    signal: globalThis.AbortSignal?.timeout?.(25_000),
     ...options,
     headers: {
       apikey: key,
@@ -186,22 +201,50 @@ async function authedFetch(path, options = {}, scope = accountStorage()) {
   const text = await response.text();
   requireOwner(scope);
   const payload = text ? parseJson(text, { message: text }) : null;
-  if (!response.ok) throw apiError(payload, `CLOUD_${response.status}`);
+  if (!response.ok) throw apiError(payload, `CLOUD_${response.status}`, response.status);
   return payload;
 }
 
 export async function loadCloudState(scope = accountStorage(), options = {}) {
-  const rows = await authedFetch("/rest/v1/franklin_user_state?select=state,revision,updated_at,device_id&limit=1", options, scope);
+  const rows = await authedFetch("/rest/v1/franklin_user_state?select=state,revision,updated_at,device_id&limit=1", { cache: "no-store", ...options }, scope);
   requireOwner(scope);
   if (!Array.isArray(rows) || rows.length > 1) throw new Error("INVALID_CLOUD_STATE");
   const row = rows[0] ?? null;
   if (row && (!row.state || typeof row.state !== "object" || Array.isArray(row.state)
       || !Number.isSafeInteger(row.revision) || row.revision < 1)) throw new Error("INVALID_CLOUD_STATE");
+  // A delayed or cached read must never roll back a revision already seen.
+  const meta = getMeta(scope);
+  if ((row?.revision ?? 0) < Math.max(meta.revision ?? 0, meta.observedRevision ?? 0)) throw new Error("REVISION_CONFLICT");
   // Observing another device's revision is never acknowledgement of a local edit.
   saveMeta(scope, { observedRevision: row?.revision ?? 0, lastRemoteUpdatedAt: row?.updated_at ?? null });
   return row;
 }
 
+// PostgreSQL jsonb can reorder object keys. A retry after a lost response
+// may acknowledge an identical write from this device, never a similar one.
+function sameJson(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object" ||
+      Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.prototype.hasOwnProperty.call(right, key) && sameJson(left[key], right[key]));
+}
+
+function confirmSave(scope, row, raw) {
+  const pending = scope.getItem(STATE_KEY) !== raw;
+  saveMeta(scope, {
+    revision: row.revision,
+    lastSyncedAt: new Date().toISOString(),
+    lastRemoteUpdatedAt: row.updated_at || null,
+    lastError: null,
+    syncStatus: pending ? "pending" : "synced",
+    pending
+  });
+  return row;
+}
+
+let saving;
 export async function saveCloudState(snapshot, options = {}) {
   const scope = accountStorage();
   const raw = scope.getItem(STATE_KEY);
@@ -209,11 +252,32 @@ export async function saveCloudState(snapshot, options = {}) {
   if (snapshot !== undefined && JSON.stringify(migrateFranklinState(snapshot).state) !== JSON.stringify(candidate)) {
     throw new Error("SNAPSHOT_NOT_CURRENT");
   }
+  // A manual sync while autosaving the same edit should share the RPC.
+  if (saving?.scope.current()) {
+    if (saving.raw === raw && saving.overwrite === Boolean(options.allowDestructiveOverwrite)) return saving.promise;
+    throw new Error("LOCAL_STATE_CHANGED");
+  }
+  const task = { scope, raw, overwrite: Boolean(options.allowDestructiveOverwrite) };
+  task.promise = uploadState(scope, raw, candidate, options)
+    .finally(() => { if (saving === task) saving = undefined; });
+  saving = task;
+  return task.promise;
+}
+
+async function uploadState(scope, raw, candidate, options) {
   const expectedRevision = getMeta(scope).revision ?? 0;
   try {
     const remote = await loadCloudState(scope);
     requireOwner(scope);
-    if ((remote?.revision ?? 0) !== expectedRevision) throw new Error("REVISION_CONFLICT");
+    if ((remote?.revision ?? 0) !== expectedRevision) {
+      if (remote?.revision === expectedRevision + 1 && remote.device_id &&
+          remote.device_id === scope.getItem(DEVICE_KEY) && scope.getItem(STATE_KEY) === raw &&
+          (getMeta(scope).revision ?? 0) === expectedRevision &&
+          sameJson(JSON.parse(JSON.stringify(candidate)), remote.state)) {
+        return confirmSave(scope, { revision: remote.revision, updated_at: remote.updated_at }, raw);
+      }
+      throw new Error("REVISION_CONFLICT");
+    }
     if (!options.allowDestructiveOverwrite && remote) {
       const guard = shouldBlockCloudPush(candidate, migrateFranklinState(remote.state).state);
       if (guard.blocked) {
@@ -235,17 +299,11 @@ export async function saveCloudState(snapshot, options = {}) {
     const row = Array.isArray(result) ? result[0] : result;
     if (row?.revision !== expectedRevision + 1) throw new Error("INVALID_CLOUD_ACK");
     if ((getMeta(scope).revision ?? 0) !== expectedRevision) throw new Error("REVISION_CONFLICT");
-    saveMeta(scope, {
-      revision: row.revision,
-      lastSyncedAt: new Date().toISOString(),
-      lastRemoteUpdatedAt: row.updated_at || null,
-      lastError: null
-    });
-    return row;
+    return confirmSave(scope, row, raw);
   } catch (error) {
     scope.assertCurrent();
     if (String(error?.message || "").includes("REVISION_CONFLICT")) {
-      saveMeta(scope, { lastError: "REVISION_CONFLICT", conflictAt: new Date().toISOString() });
+      saveMeta(scope, { lastError: "REVISION_CONFLICT", syncStatus: "conflict", conflictAt: new Date().toISOString() });
       throw new Error("REVISION_CONFLICT");
     }
     saveMeta(scope, { lastError: String(error?.message || error), errorAt: new Date().toISOString() });
@@ -261,7 +319,7 @@ export function cloudSyncFailureState(error) {
     message: code === "REVISION_CONFLICT"
       ? "Cloud revision conflict. No data was overwritten."
       : `Cloud sync failed: ${code}`,
-    retryable: !["AUTH_REQUIRED", "REVISION_CONFLICT", "ACCOUNT_CHANGED"].includes(code),
+    retryable: Boolean(transient(error)) || code === "LOCAL_STATE_CHANGED",
     occurredAt: new Date().toISOString()
   };
 }
@@ -301,7 +359,8 @@ export async function restoreCloudToThisDevice() {
 function installRemote(scope, remote, current) {
   requireOwner(scope);
   if (scope.getItem(STATE_KEY) !== current) throw new Error("LOCAL_STATE_CHANGED");
-  if (remote.revision < (getMeta(scope).revision ?? 0)) throw new Error("REVISION_CONFLICT");
+  const meta = getMeta(scope);
+  if (remote.revision < Math.max(meta.revision ?? 0, meta.observedRevision ?? 0)) throw new Error("REVISION_CONFLICT");
   const currentState = localSnapshot(scope);
   const candidate = migrateFranklinState(remote.state).state;
   const validation = validateRestoredCandidate(remote.state, candidate);
@@ -325,6 +384,8 @@ function installRemote(scope, remote, current) {
   scope.setItem(STATE_KEY, JSON.stringify(candidate));
   saveMeta(scope, {
     revision: remote.revision,
+    pending: false,
+    syncStatus: "synced",
     lastError: null,
     restoredAt: new Date().toISOString(),
     restoredReportCount: candidateSummary.reportCount,
@@ -480,20 +541,24 @@ export function showOfflineChoice(root) {
 
 async function buildPanel() {
   const workspace = accountStorage();
-  const session = await ensureCloudSession();
+  // A temporary refresh failure must not hide the account or sign-out control.
+  const session = await ensureCloudSession().catch(() => getCloudSession());
   if (!workspace.current()) return;
+  const meta = getMeta(workspace);
+  const syncLabel = meta.syncStatus === "conflict" ? "هناك تعارض في النسخ. احفظ نسخة احتياطية قبل الاستعادة."
+    : meta.pending ? "توجد تعديلات محلية لم تُرفع بعد." : "المزامنة السحابية مفعلة.";
   const backdrop = document.createElement("div");
   backdrop.className = "franklin-cloud-backdrop";
   backdrop.innerHTML = `<section class="franklin-cloud-panel" role="dialog" aria-modal="true" aria-label="Franklin Cloud">
     <div class="franklin-cloud-head"><h2>Franklin Cloud</h2><button class="franklin-cloud-close" type="button" aria-label="إغلاق">×</button></div>
     ${session ? `
       <div class="franklin-cloud-status">متصل بالحساب: <bdi dir="ltr">${h(session.user?.email || "")}</bdi></div>
-      <div data-cloud-status class="franklin-cloud-status">المزامنة السحابية مفعلة.</div>
+      <div data-cloud-status class="franklin-cloud-status">${syncLabel}</div>
       <div class="franklin-cloud-actions">
         <button type="button" data-cloud-sync data-primary="true">مزامنة الآن</button>
         <button type="button" data-cloud-restore>تنزيل النسخة السحابية لهذا الجهاز</button>
         <button type="button" data-cloud-audit>إنشاء رابط فحص لمدة 24 ساعة</button>
-        <button type="button" data-cloud-signout>تسجيل الخروج</button>
+        <button type="button" data-cloud-signout>تسجيل الخروج من هذا الجهاز</button>
       </div>
       <div data-audit-list></div>
     ` : `
@@ -602,35 +667,85 @@ export function mountCloudControls(store) {
   trigger.addEventListener("click", () => buildPanel());
   document.body.appendChild(trigger);
 
-  const scope = accountStorage();
-  if (!scope.owner) return;
-  let timer = null;
-  store.subscribe((_, view) => {
-    if (view?.presentationOnly || !scope.current()) return;
-    clearTimeout(timer);
-    timer = setTimeout(async () => {
-      if (!scope.current()) return;
-      try {
-        await saveCloudState();
-      } catch (error) {
-        if (!scope.current()) return;
-        const failure = cloudSyncFailureState(error);
-        saveMeta(scope, { lastError: failure.code, errorAt: failure.occurredAt, syncStatus: failure.status });
-        store.state.notice = store.state.language === "ar" && failure.status === "conflict"
-          ? "توجد نسخة أحدث على السحابة. احتُفظ بتعديلاتك على الجهاز. صدّر نسخة احتياطية قبل تنزيل النسخة الأحدث ودمجها."
-          : failure.message;
-        store.refreshPresentation();
-        document.dispatchEvent(new CustomEvent("franklin:cloud-sync-error", { detail: failure }));
-        if (error?.message === "REVISION_CONFLICT") {
-          document.dispatchEvent(new CustomEvent("franklin:cloud-conflict"));
-        }
-      }
-    }, 1800);
-  });
+  bindCloudSync(store);
+}
 
-  const interval = setInterval(() => { if (scope.current()) void ensureCloudSession(); }, 10 * 60 * 1000);
+// Persist only a pending flag in the owner's metadata. Always read the latest
+// local state at send time, never retain a second copy of private reports.
+export function bindCloudSync(store) {
+  const scope = accountStorage();
+  if (!scope.owner || window.__FRANKLIN_AUDIT_MODE?.readOnly) return;
+  let timer, running = false, closed = false, retry = 0, notice;
+  const active = () => !closed && scope.current();
+
+  function schedule(delay) {
+    clearTimeout(timer);
+    if (active()) timer = setTimeout(flush, delay);
+  }
+
+  function report(error) {
+    if (!active()) return;
+    const failure = cloudSyncFailureState(error);
+    try {
+      saveMeta(scope, { lastError: failure.code, errorAt: failure.occurredAt, syncStatus: failure.status });
+    } catch { /* Local quota errors must remain visible even when metadata cannot be saved. */ }
+    notice = store.state.language === "ar"
+      ? failure.status === "conflict"
+        ? "توجد نسخة أحدث على السحابة. احتُفظ بتعديلاتك على الجهاز. صدّر نسخة احتياطية قبل تنزيل النسخة الأحدث ودمجها."
+        : failure.retryable ? "حُفظ التعديل على الجهاز. ستُعاد محاولة المزامنة تلقائيًا." : "تعذرت المزامنة. راجع حالة الحساب والنسخة المحلية."
+      : failure.message;
+    store.state.notice = notice;
+    store.refreshPresentation();
+    document.dispatchEvent(new CustomEvent("franklin:cloud-sync-error", { detail: failure }));
+    if (failure.status === "conflict") document.dispatchEvent(new CustomEvent("franklin:cloud-conflict"));
+    if (failure.retryable) schedule(Math.min(60_000, 3000 * 2 ** Math.min(retry++, 5)));
+  }
+
+  async function flush() {
+    if (!active() || running) return;
+    const meta = getMeta(scope);
+    if (!meta.pending || meta.syncStatus === "conflict" || !scope.getItem(STATE_KEY)) return;
+    running = true;
+    try {
+      await saveCloudState();
+      if (!active()) return;
+      retry = 0;
+      // A newer edit can arrive while the previous POST is in flight.
+      if (getMeta(scope).pending) schedule(1800);
+      else if (notice && store.state.notice === notice) {
+        store.state.notice = "";
+        store.refreshPresentation();
+      }
+    } catch (error) {
+      report(error);
+    } finally {
+      running = false;
+    }
+  }
+
+  const unsubscribe = store.subscribe((state, view) => {
+    if (view?.presentationOnly || state.storageConflict || !active()) return;
+    try {
+      if (getMeta(scope).syncStatus === "conflict") return;
+      saveMeta(scope, { pending: true, syncStatus: "pending" });
+      schedule(1800);
+    } catch (error) {
+      report(error);
+    }
+  });
+  const resume = () => {
+    if (active() && getMeta(scope).pending) schedule(0);
+  };
+  const interval = setInterval(() => {
+    if (active()) void ensureCloudSession().catch(() => {}); // Transport failure. Retry at the next refresh.
+  }, 10 * 60 * 1000);
+  window.addEventListener("online", resume);
   window.addEventListener("franklin:workspace-closing", () => {
+    closed = true;
+    unsubscribe();
+    window.removeEventListener("online", resume);
     clearTimeout(timer);
     clearInterval(interval);
   }, { once: true });
+  resume();
 }

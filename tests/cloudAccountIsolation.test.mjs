@@ -33,7 +33,7 @@ function install(t) {
       return Response.json({ user: { id: user }, access_token: user, refresh_token: user, expires_in: 3600 });
     }
     if (url.includes("grant_type=refresh_token")) return api.refresh();
-    if (url.endsWith("/logout")) return Response.json({});
+    if (url.endsWith("/logout?scope=local")) return Response.json({});
     if (url.includes("franklin_user_state?")) return Response.json(await api.read());
     if (url.endsWith("/rpc/franklin_save_state")) {
       const body = JSON.parse(options.body);

@@ -75,24 +75,24 @@ export function selectField(field, candidates = [], options = {}) {
 export function statusFromTimestamp(value, timestamp, staleAfterDays, manual = false) {
   if (!hasUsableValue(value)) return UPDATE_STATUS.MISSING;
   if (manual) return UPDATE_STATUS.MANUAL;
-  if (!timestamp || !Number.isFinite(staleAfterDays)) return UPDATE_STATUS.FRESH;
+  if (!timestamp) return UPDATE_STATUS.OUTDATED;
   const updated = new Date(timestamp);
   if (Number.isNaN(updated.getTime())) return UPDATE_STATUS.OUTDATED;
   const ageMs = Date.now() - updated.getTime();
   const ageDays = ageMs / 86_400_000;
-  return ageDays > staleAfterDays ? UPDATE_STATUS.OUTDATED : UPDATE_STATUS.FRESH;
+  return ageDays < 0 || ageDays > staleAfterDays ? UPDATE_STATUS.OUTDATED : UPDATE_STATUS.FRESH;
 }
 
 export function hasUsableValue(value) {
+  if (isDataField(value) && (value.updateStatus === UPDATE_STATUS.MISSING || value.source === SOURCES.MISSING)) return false;
   const unwrapped = readFieldValue(value);
-  if (unwrapped === null || unwrapped === undefined || unwrapped === "") return false;
-  if (typeof unwrapped === "number") return Number.isFinite(unwrapped);
-  return true;
+  if (typeof unwrapped === "string") return unwrapped.trim() !== "";
+  return Number.isFinite(unwrapped);
 }
 
 function inferStatus(value, options) {
   if (!hasUsableValue(value)) return UPDATE_STATUS.MISSING;
-  if (options.source === SOURCES.MANUAL) return UPDATE_STATUS.MANUAL;
+  if (!options.source || options.source === SOURCES.MANUAL) return UPDATE_STATUS.MANUAL;
   return statusFromTimestamp(value, options.timestamp, options.staleAfterDays, false);
 }
 

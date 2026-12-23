@@ -232,7 +232,7 @@ async function serveStatic(request, response, url, { env, publicDir }) {
   const pathname = normalizePathname(url.pathname);
 
   if (!authenticated && !publicUnauthenticatedPaths.has(pathname)) {
-    if (acceptsHtml(request)) {
+    if (acceptsHtml(request, pathname)) {
       await sendFile(response, path.join(publicDir, "login.html"));
       return;
     }
@@ -248,23 +248,38 @@ async function serveStatic(request, response, url, { env, publicDir }) {
   }
 
   try {
-    await sendFile(response, filePath);
+    await sendFile(response, filePath, { env, publicDir });
   } catch {
-    if (acceptsHtml(request) && authenticated) {
-      await sendFile(response, path.join(publicDir, "index.html"));
+    if (acceptsHtml(request, pathname) && authenticated) {
+      await sendFile(response, path.join(publicDir, "index.html"), { env, publicDir });
       return;
     }
     sendText(response, 404, "Not found", "text/plain; charset=utf-8");
   }
 }
 
-async function sendFile(response, filePath) {
-  const body = await readFile(filePath);
-  const contentType = mime[path.extname(filePath)] || "application/octet-stream";
+async function sendFile(response, filePath, { env, publicDir } = {}) {
+  let body = await readFile(filePath);
+  const relative = publicDir && path.relative(publicDir, filePath);
   const headers = {
-    "Content-Type": contentType,
-    "Cache-Control": path.basename(filePath) === "service-worker.js" ? "no-cache" : "private, max-age=300"
+    "Content-Type": mime[path.extname(filePath)] || "application/octet-stream",
+    // Login and app HTML share a URL. Re-check the private cookie after every
+    // login, logout or session expiry, including requests for protected assets.
+    "Cache-Control": "private, no-store",
+    "Vary": "Cookie"
   };
+  if (relative === "index.html" || relative === "rescue.html") {
+    // These two files are immutable trusted templates with no interpolated data.
+    // Permit their exact classic scripts while retaining the ban on handlers.
+    const html = body.toString("utf8").replace(/\r\n?/g, "\n");
+    const hashes = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), ([, source]) =>
+      `'sha256-${crypto.createHash("sha256").update(source).digest("base64")}'`);
+    headers["Content-Security-Policy"] = contentSecurityPolicy(env, hashes);
+  } else if (relative === "service-worker.js") {
+    // Cache Storage is independent of HTTP Cache-Control. Pages keeps the
+    // static worker; the authenticated host may only store the offline page.
+    body = Buffer.concat([Buffer.from("self.FRANKLIN_PRIVATE_SERVER = true;\n"), body]);
+  }
   response.writeHead(200, headers);
   response.end(body);
 }
@@ -992,14 +1007,18 @@ function applyCorsHeaders(response, request, env) {
 }
 
 function applySecurityHeaders(response, env = {}) {
-  const cloudOrigin = safeOrigin(env.FRANKLIN_SUPABASE_URL);
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
   response.setHeader("X-Frame-Options", "DENY");
-  response.setHeader("Content-Security-Policy", [
+  response.setHeader("Content-Security-Policy", contentSecurityPolicy(env));
+}
+
+function contentSecurityPolicy(env, scriptHashes = []) {
+  const cloudOrigin = safeOrigin(env.FRANKLIN_SUPABASE_URL);
+  return [
     "default-src 'self'",
-    "script-src 'self'",
+    ["script-src 'self'", ...scriptHashes].join(" "),
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self' data:",
@@ -1009,7 +1028,7 @@ function applySecurityHeaders(response, env = {}) {
     "base-uri 'none'",
     "frame-ancestors 'none'",
     "form-action 'self'"
-  ].join("; "));
+  ].join("; ");
 }
 
 function safeOrigin(value) {
@@ -1079,8 +1098,11 @@ function preferredLanguage(request) {
   return String(request.headers["accept-language"] || "").toLowerCase().startsWith("ar") ? "ar" : "en";
 }
 
-function acceptsHtml(request) {
-  return String(request.headers.accept || "").includes("text/html") || request.method === "GET";
+function acceptsHtml(request, pathname) {
+  // Do not send the login or app document as a successful JavaScript response.
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  const extension = path.extname(pathname);
+  return !extension || extension === ".html" || String(request.headers.accept || "").includes("text/html");
 }
 
 function normalizePathname(pathname) {

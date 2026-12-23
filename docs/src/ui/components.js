@@ -7520,7 +7520,8 @@ function createActions(store) {
           : (store.state.language === "ar" ? "لم يتم العثور على شركات." : "No companies found.");
         store.set({ searchResults: results, loading: false, processingStage: "idle", notice });
       } catch (error) {
-        store.set({ loading: false, processingStage: "idle", notice: analysisText(error.userMessage || "Search failed. Market data is configured on the private server.") });
+        const fallback = store.state.language === "ar" ? "تعذّر البحث في بيانات السوق. حاول لاحقًا." : "Market search failed. Try again later.";
+        store.set({ loading: false, processingStage: "idle", notice: analysisText(error.userMessage || fallback) });
       }
     },
     async loadCompany(ticker) {
@@ -7529,7 +7530,8 @@ function createActions(store) {
         const company = await fetchResearchData(ticker, store.state.manualInputs, store.state.company);
         store.openValuationWorkspace(company);
       } catch (error) {
-        store.set({ loading: false, processingStage: "idle", notice: analysisText(error.userMessage || "Could not load live data. Market data is configured on the private server.") });
+        const fallback = store.state.language === "ar" ? "تعذّر تحميل بيانات السوق الحالية. حاول لاحقًا." : "Could not load live market data. Try again later.";
+        store.set({ loading: false, processingStage: "idle", notice: analysisText(error.userMessage || fallback) });
       }
     }
   };

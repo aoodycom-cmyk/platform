@@ -29,7 +29,7 @@ export function buildInstitutionalResearch(researchResult) {
 }
 
 function buildCompanyProfile(company) {
-  const source = sourceLabel(company.researchProfile?.source || company.dataPlatform?.activeSource || "Verified provider data");
+  const source = sourceLabel(company.researchProfile?.source || company.dataPlatform?.activeSource);
   return {
     source,
     businessSummary: text(company.researchProfile?.businessSummary),
@@ -87,7 +87,7 @@ function buildHistoricalPerformance(company) {
 function buildHistoricalValuation(company) {
   const current = latestFinancial(company);
   const price = toNumber(company.quote?.price);
-  const enterpriseValue = toNumber(company.quote?.enterpriseValue) || toNumber(company.quote?.marketCap);
+  const enterpriseValue = toNumber(company.quote?.enterpriseValue);
   const marketCap = toNumber(company.quote?.marketCap);
   const shares = toNumber(current.shares);
   const currentMarketCap = Number.isFinite(marketCap) ? marketCap : Number.isFinite(price) && Number.isFinite(shares) ? price * shares : null;
@@ -262,12 +262,12 @@ function normalizeEvent(item) {
     year: item.year || "",
     type: item.type || "Research",
     title: item.title || item.description || MISSING,
-    source: sourceLabel(item.source || "Verified provider data")
+    source: sourceLabel(item.source)
   };
 }
 
 function event(year, type, title, source) {
-  return { year, type, title, source: sourceLabel(source || "Verified provider data") };
+  return { year, type, title, source: sourceLabel(source) };
 }
 
 function text(value) {

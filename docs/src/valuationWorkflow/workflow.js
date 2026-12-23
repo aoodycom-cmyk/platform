@@ -4,6 +4,7 @@ import { CANONICAL_METHODOLOGY_VERSION, insolvencySignals, runAnalystBrainEngine
 import { validateAnalystBrainOutput } from "../analystBrain/schemaValidator.js";
 import { calculateRangeFairValue, calculateUpside, highestValue } from "../domain/evaluatedCompanies.js";
 import { clamp, safeDiv, toNumber, weightedAverage } from "../domain/financialMetrics.js";
+import { hasUsableValue, isDataField, readFieldValue, SOURCES, UPDATE_STATUS } from "../dataPlatform/fields.js";
 
 export const VALUATION_WORKFLOW_VERSION = "7.0.0";
 export const VALUATION_METHODOLOGY_VERSION = "fixed-methodology-2026.07";
@@ -367,7 +368,7 @@ export function applyParsedPreview(workspace) {
 
 export function confirmWorkspaceField(workspace, fieldId) {
   const next = clone(workspace);
-  if (next.inputs[fieldId]) {
+  if (hasUsableValue(next.inputs[fieldId]?.value)) {
     next.inputs[fieldId].userConfirmed = true;
     next.inputs[fieldId].rejected = false;
     next.inputs[fieldId].notAvailable = false;
@@ -432,7 +433,7 @@ export function buildDataReview(workspace) {
 
   for (const definition of FIELD_DEFINITIONS) {
     const item = workspace.inputs?.[definition.id];
-    if (!item || item.rejected || item.notAvailable || item.value === "" || item.value === null || item.value === undefined) {
+    if (!item || item.rejected || item.notAvailable || !hasUsableValue(item.value)) {
       if (definition.required && !item?.notAvailable) missing.push(reviewItem(definition, item));
       continue;
     }
@@ -441,7 +442,7 @@ export function buildDataReview(workspace) {
     if (!item.userConfirmed && item.mode === "Automatic") unconfirmedParsed.push(entry);
     if (item.mode === "Automatic") automatic.push(entry);
     if (item.mode === "Manual") manual.push(entry);
-    if (isOutdated(item.sourceDate, nowMs)) outdated.push(entry);
+    if (item.outdated || isOutdated(item.sourceDate, nowMs)) outdated.push(entry);
     if (item.conflict) conflicting.push(entry);
   }
 
@@ -816,17 +817,24 @@ function companySeedFields(company, timestamp) {
     analystTargetHigh: company.consensus?.high
   };
   return Object.fromEntries(Object.entries(seeds)
-    .filter(([, value]) => value !== null && value !== undefined && value !== "")
-    .map(([fieldId, value]) => [fieldId, normalizeFieldValue({
-      fieldId,
-      value,
-      source: company.dataPlatform?.activeSource || "Automatically Fetched Data",
-      sourceDate: company.dataPlatform?.updatedAt?.slice(0, 10) || timestamp.slice(0, 10),
-      mode: "Automatic",
-      confidence: company.dataPlatform?.health?.overallScore ? company.dataPlatform.health.overallScore / 100 : 0.72,
-      userConfirmed: false,
-      originalTextReference: "Fetched company snapshot"
-    })]));
+    .filter(([, value]) => hasUsableValue(value))
+    .map(([fieldId, value]) => {
+      const field = isDataField(value) ? value : null;
+      const date = field ? field.timestamp : company.dataPlatform?.updatedAt || timestamp;
+      const input = normalizeFieldValue({
+        fieldId,
+        value: readFieldValue(value),
+        source: field?.source || company.dataPlatform?.activeSource || SOURCES.MANUAL,
+        sourceDate: typeof date === "string" ? date.slice(0, 10) : "",
+        mode: "Automatic",
+        confidence: (field?.confidence ?? company.dataPlatform?.health?.overallScore ?? 0) / 100,
+        userConfirmed: false,
+        originalTextReference: field?.field || "Company snapshot"
+      });
+      if (field?.updateStatus === UPDATE_STATUS.CONFLICT) input.conflict = true;
+      if (field?.updateStatus === UPDATE_STATUS.OUTDATED) input.outdated = true;
+      return [fieldId, input];
+    }));
 }
 
 function normalizeFieldValue(input) {
@@ -836,7 +844,7 @@ function normalizeFieldValue(input) {
     label: input.label || definition.label || input.fieldId,
     value: input.value,
     source: input.source || "Manual Input",
-    sourceDate: input.sourceDate || today(),
+    sourceDate: input.sourceDate ?? today(),
     mode: input.mode || "Manual",
     confidence: clamp(toNumber(input.confidence) ?? 0.5, 0, 1),
     userConfirmed: Boolean(input.userConfirmed),
@@ -1682,7 +1690,7 @@ function reviewItem(definition, item = {}) {
 }
 
 function usableConfirmed(item) {
-  return Boolean(item && !item.rejected && !item.notAvailable && item.userConfirmed && item.value !== null && item.value !== undefined && item.value !== "");
+  return Boolean(item && !item.rejected && !item.notAvailable && item.userConfirmed && hasUsableValue(item.value));
 }
 
 function isOutdated(sourceDate, nowMs) {

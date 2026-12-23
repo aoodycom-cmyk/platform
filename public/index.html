@@ -24,7 +24,9 @@
       if(window.Promise&&!Promise.prototype.finally){Promise.prototype.finally=function(callback){var P=this.constructor||Promise;return this.then(function(value){return P.resolve(callback()).then(function(){return value;});},function(reason){return P.resolve(callback()).then(function(){throw reason;});});};}
       function recordBootIssue(type,detail){window.__FRANKLIN_BOOT_EVENTS.push({type:type,detail:String(detail&&(detail.message||detail.reason||detail.error||detail)||"Unknown boot issue").slice(0,260),at:new Date().toISOString()});}
       function escapeHtml(value){return String(value||"").replace(/[&<>"']/g,function(char){return({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[char];});}
-      function showBootFallback(reason){if(window.__FRANKLIN_APP_READY)return;var root=document.getElementById("app");if(!root||root.dataset.franklinMounted==="true")return;var events=window.__FRANKLIN_BOOT_EVENTS||[],latest=events.length?events[events.length-1].detail:String(reason||"Safari did not finish loading Franklin.");root.innerHTML='<main style="min-height:100dvh;display:grid;place-items:center;padding:20px;background:#0e1011;color:#f0f1f2;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Tahoma,Arial,sans-serif;box-sizing:border-box"><section dir="rtl" style="width:min(100%,430px);display:grid;gap:14px;padding:20px;border:1px solid rgba(255,255,255,.12);border-radius:16px;background:#17191a"><h1 style="margin:0;font-size:22px">تعذر فتح فرانكلين</h1><p>بياناتك محفوظة. أعد المحاولة.</p><details style="border-top:1px solid rgba(255,255,255,.12);padding-top:10px;color:#9aa1b6"><summary style="min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px">تفاصيل تقنية</summary><code dir="ltr" style="display:block;white-space:pre-wrap;word-break:break-word;padding:11px;border:1px solid rgba(255,255,255,.12);border-radius:10px;background:#0e1011;color:#9aa1b6;font-size:12px;line-height:1.5">'+escapeHtml(latest)+'</code></details><button onclick="window.location.reload()">إعادة المحاولة</button></section></main>';}
+      function showBootFallback(reason){if(window.__FRANKLIN_APP_READY)return;var root=document.getElementById("app");if(!root||root.dataset.franklinMounted==="true")return;var events=window.__FRANKLIN_BOOT_EVENTS||[],latest=events.length?events[events.length-1].detail:String(reason||"Safari did not finish loading Franklin.");root.innerHTML='<main style="min-height:100dvh;display:grid;place-items:center;padding:20px;background:#0e1011;color:#f0f1f2;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Tahoma,Arial,sans-serif;box-sizing:border-box"><section dir="rtl" style="width:min(100%,430px);display:grid;gap:14px;padding:20px;border:1px solid rgba(255,255,255,.12);border-radius:16px;background:#17191a"><h1 style="margin:0;font-size:22px">تعذر فتح فرانكلين</h1><p>بياناتك محفوظة. أعد المحاولة.</p><details style="border-top:1px solid rgba(255,255,255,.12);padding-top:10px;color:#9aa1b6"><summary style="min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px">تفاصيل تقنية</summary><code dir="ltr" style="display:block;white-space:pre-wrap;word-break:break-word;padding:11px;border:1px solid rgba(255,255,255,.12);border-radius:10px;background:#0e1011;color:#9aa1b6;font-size:12px;line-height:1.5">'+escapeHtml(latest)+'</code></details><button type="button" data-boot-retry>إعادة المحاولة</button></section></main>';
+        root.querySelector("[data-boot-retry]").addEventListener("click", function () { window.location.reload(); });
+      }
       window.addEventListener("error",function(event){recordBootIssue("error",event.error||event.message);window.setTimeout(function(){showBootFallback(event.message);},250);});
       window.addEventListener("unhandledrejection",function(event){recordBootIssue("unhandledrejection",event.reason);window.setTimeout(function(){showBootFallback(event.reason);},250);});
       window.addEventListener("franklin:boot-ready",function(){window.__FRANKLIN_APP_READY=true;});
@@ -32,7 +34,31 @@
     }());
   </script>
   <script>
-    (function(){var version="earnings-header-20260905-1-experience-20261024-1-iphone-safearea-20261025-1-import-diagnostics-20261025-1-entry-20261221-1",forceReset=/(?:[?&](?:fresh|reset-pwa)=)/.test(window.location.search||"");if(!("serviceWorker" in navigator)||!("caches" in window))return;if(!forceReset&&sessionStorage.getItem("franklin-cache-reset")===version)return;sessionStorage.setItem("franklin-cache-reset",version);Promise.all([navigator.serviceWorker.getRegistrations().then(function(items){return Promise.all(items.map(function(item){return item.unregister();}));}),caches.keys().then(function(keys){return Promise.all(keys.filter(function(key){return key.indexOf("franklin-research")===0;}).map(function(key){return caches.delete(key);}));})]).finally(function(){if(!forceReset){window.location.reload();return;}var nextUrl=new URL(window.location.href);nextUrl.searchParams.delete("fresh");nextUrl.searchParams.delete("reset-pwa");nextUrl.searchParams.set("v",version);window.location.replace(nextUrl.toString());});}());
+    (function () {
+      var forceReset = /(?:[?&](?:fresh|reset-pwa)=)/.test(window.location.search || "");
+      if (!("serviceWorker" in navigator) || !("caches" in window)) return;
+      // Normal updates are handled by the worker. Unregistering and reloading
+      // on every new tab would race the first sign-in and discard local edits.
+      try { sessionStorage.setItem("franklin-cache-reset", window.__FRANKLIN_BOOT_VERSION); } catch (_) {}
+      if (!forceReset) return;
+      var scope = new URL(".", window.location.href).href;
+      Promise.all([
+        navigator.serviceWorker.getRegistrations().then(function (items) {
+          return Promise.all(items.filter(function (item) { return item.scope === scope; })
+            .map(function (item) { return item.unregister(); }));
+        }),
+        caches.keys().then(function (keys) {
+          return Promise.all(keys.filter(function (key) { return key.indexOf("franklin-research-") === 0; })
+            .map(function (key) { return caches.delete(key); }));
+        })
+      ]).finally(function () {
+        var nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete("fresh");
+        nextUrl.searchParams.delete("reset-pwa");
+        nextUrl.searchParams.set("v", window.__FRANKLIN_BOOT_VERSION);
+        window.location.replace(nextUrl.toString());
+      });
+    }());
   </script>
   <link rel="stylesheet" href="./styles.css?v=earnings-header-20260905-1-experience-20261024-1-iphone-safearea-20261025-1-import-diagnostics-20261025-1-entry-20261221-1">
   <link rel="stylesheet" href="./styles-mobile-scorecard-figma.css?v=earnings-header-20260905-1-experience-20261024-1-iphone-safearea-20261025-1-import-diagnostics-20261025-1-entry-20261221-1">
